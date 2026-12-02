@@ -1245,6 +1245,98 @@ class CLIInventoryTests(ServerConfigMixin):
         with patch("shiplord.cli.sys.stdin.isatty", return_value=True), patch("shiplord.cli.sys.stderr.isatty", return_value=True):
             self.assertIsNotNone(cli._interactive_admin_prompt(True))
 
+    def test_piped_stdin_prompts_via_controlling_tty_and_fails_fast_without_one(self):
+        with patch("shiplord.cli.sys.stdin.isatty", return_value=False), \
+             patch("shiplord.cli.sys.stderr.isatty", return_value=True), \
+             patch("shiplord.cli.os.open", return_value=42) as opener, \
+             patch("shiplord.cli.os.close") as closer:
+            self.assertIs(cli._interactive_admin_prompt(False), cli.getpass.getpass)
+            self.assertIs(cli._interactive_admin_prompt(True), cli.getpass.getpass)
+        self.assertEqual(opener.call_count, 2)
+        closer.assert_called_with(42)
+
+        with patch("shiplord.cli.sys.stdin.isatty", return_value=False), \
+             patch("shiplord.cli.sys.stderr.isatty", return_value=True), \
+             patch("shiplord.cli.os.open", side_effect=OSError("no tty")):
+            self.assertIsNone(cli._interactive_admin_prompt(False))
+
+        with patch("shiplord.cli.sys.stdin.isatty", return_value=False), \
+             patch("shiplord.cli.sys.stderr.isatty", return_value=False), \
+             patch("shiplord.cli.os.open") as opener:
+            self.assertIsNone(cli._interactive_admin_prompt(True))
+        opener.assert_not_called()
+
+    def test_piped_env_set_and_registry_login_keep_payload_separate_from_sudo_prompt(self):
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+
+            seen_requests: list[dict] = []
+
+            def fake_runner(command: list[str], payload: bytes, timeout: float):
+                if "sudo -n" in command[-1]:
+                    return b"", b"sudo: a password is required\n", 1
+                password, _, frame_bytes = payload.partition(b"\n")
+                self.assertEqual(password, b"sudo-secret")
+                req = read_frame(io.BytesIO(frame_bytes))
+                seen_requests.append(req)
+                if req["action"] == "environment":
+                    return _frame({"status": "ok", "request_id": req["request_id"],
+                                   "result": {"keys": ["API_KEY"], "changed": True}}), b"", 0
+                return _frame({"status": "ok", "request_id": req["request_id"],
+                               "result": {"registries": [{"registry": "ghcr.io", "username": "bot"}]}}), b"", 0
+
+            class _TtyStream(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            real_admin_client = cli.AdminClient
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch.dict(os.environ, self.env(config), clear=True), \
+                     patch("shiplord.cli.AdminClient", side_effect=lambda t, prompt=None: real_admin_client(t, prompt=prompt, runner=fake_runner)), \
+                     patch("shiplord.cli.sys.stderr", _TtyStream()), \
+                     patch("shiplord.cli._has_controlling_tty", return_value=True), \
+                     patch("shiplord.cli.getpass.getpass", return_value="sudo-secret"):
+                    with patch("shiplord.cli.sys.stdin", io.StringIO("API_KEY=env-value\n")), \
+                         redirect_stdout(io.StringIO()) as env_out:
+                        cli.env_set(assignment=None, from_file=Path("-"), json_output=True)
+                    with patch("shiplord.cli.sys.stdin", io.StringIO("ghp_token_value\n")), \
+                         redirect_stdout(io.StringIO()) as reg_out:
+                        cli.registry_login_command(username="bot", token_file=None, token_stdin=True,
+                                                   registry="ghcr.io", json_output=True)
+
+                self.assertEqual(json.loads(env_out.getvalue())["keys"], ["API_KEY"])
+                self.assertEqual(json.loads(reg_out.getvalue())["registries"],
+                                 [{"registry": "ghcr.io", "username": "bot"}])
+                self.assertEqual(seen_requests[0]["arguments"]["text"], "API_KEY=env-value\n")
+                self.assertEqual(seen_requests[1]["arguments"]["token"], "ghp_token_value")
+
+                # Headless (no /dev/tty) must fail fast with exit 3 and authorization_required.
+                with patch.dict(os.environ, self.env(config), clear=True), \
+                     patch("shiplord.cli.AdminClient", side_effect=lambda t, prompt=None: real_admin_client(t, prompt=prompt, runner=fake_runner)), \
+                     patch("shiplord.cli.sys.stdin", io.StringIO("API_KEY=env-value\n")), \
+                     patch("shiplord.cli.sys.stderr", _TtyStream()), \
+                     patch("shiplord.cli._has_controlling_tty", return_value=False), \
+                     patch("shiplord.cli.getpass.getpass", side_effect=AssertionError("must not prompt")), \
+                     redirect_stdout(io.StringIO()) as headless_out:
+                    with self.assertRaises(cli.typer.Exit) as exited:
+                        cli.env_set(assignment=None, from_file=Path("-"), json_output=True)
+                self.assertEqual(exited.exception.exit_code, 3)
+                self.assertEqual(json.loads(headless_out.getvalue())["error_code"], "authorization_required")
+            finally:
+                os.chdir(old_cwd)
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}
