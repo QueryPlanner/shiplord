@@ -319,6 +319,31 @@ class ReleaseCliTests(unittest.TestCase):
         self.assertEqual(payload["dirty_paths"], ["app.py"])
         self.assertEqual(payload["dirty_count"], 1)
 
+    def test_release_preflight_stops_before_docker_build_on_unprovisioned_or_incompatible_helper(self):
+        from unittest.mock import Mock
+        from shiplord.client import ClientError
+
+        for code, err in ((3, ClientError("access denied", 3)),
+                          (4, ClientError("the server helper speaks a different protocol version", 4))):
+            with self.subTest(code=code):
+                docker = FakeDocker()
+                git = FakeGit()
+                helper = Mock()
+                helper.call.side_effect = err
+                with tempfile.TemporaryDirectory() as directory:
+                    builder = build.Builder(runner=docker, git_runner=git, directory=Path(directory))
+                    with patch("shiplord.cli._manifest", return_value=self.manifest()), \
+                         patch("shiplord.cli._helper", return_value=helper), \
+                         patch("shiplord.cli._head_commit", return_value=COMMIT), \
+                         patch("shiplord.cli.commands.commit_sequence", return_value=1001), \
+                         patch("shiplord.commands.build.Builder", return_value=builder), \
+                         patch("shiplord.cli.commands.deploy_application") as deploy:
+                        res = CliRunner().invoke(cli.app, ["release", "--json"])
+                self.assertEqual(res.exit_code, code, res.output)
+                self.assertEqual(docker.calls, [])
+                deploy.assert_not_called()
+                helper.call.assert_called_once_with("capabilities")
+
 
 if __name__ == "__main__":
     unittest.main()

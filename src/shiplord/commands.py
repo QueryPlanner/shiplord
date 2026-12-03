@@ -394,27 +394,31 @@ def validate_deploy_inputs(manifest: dict, artifact: str | Path, commit: str) ->
 
 
 def uses_shutdown_policy(manifest: dict) -> bool:
-    return any(key in manifest["deploy"] for key in ("shutdown_timeout_seconds", "shutdown_timeout_action"))
+    deploy = manifest.get("deploy") or {}
+    return any(key in deploy for key in ("shutdown_timeout_seconds", "shutdown_timeout_action"))
 
 
 def uses_runtime_knobs(manifest: dict) -> bool:
     """A manifest asks for a knob an older helper would not apply (its validator would refuse it)."""
-    return ("cpu_limit" in manifest["resources"] or "init" in manifest["deploy"]
-            or any(key in manifest["deploy"] for key in ("readiness_status", "readiness_interval_seconds")))
+    resources = manifest.get("resources") or {}
+    deploy = manifest.get("deploy") or {}
+    return ("cpu_limit" in resources or "init" in deploy
+            or any(key in deploy for key in ("readiness_status", "readiness_interval_seconds")))
 
 
-def require_feature_support(manifest: dict, client: HelperClient) -> None:
-    """Refuse settings an older helper would ignore, before submitting a plan or a job."""
-    required = {}
+def require_feature_support(manifest: dict, client: HelperClient, *, always_probe: bool = False,
+                            extra_required: dict[str, str] | None = None) -> None:
+    """Refuse settings an older helper would ignore, before submitting a plan, build, or job."""
+    required = dict(extra_required or {})
     if "storage" in manifest:
         required[STORAGE_FEATURE] = "[storage]"
     if uses_shutdown_policy(manifest):
         required[SHUTDOWN_FEATURE] = "shutdown_timeout_*"
     if uses_runtime_knobs(manifest):
         required[RUNTIME_KNOBS_FEATURE] = "cpu_limit, init or the readiness settings"
-    if manifest["template"] == "generic":
+    if manifest.get("template") == "generic":
         required[GENERIC_DOCKER_FEATURE] = "template = generic"
-    if not required:
+    if not required and not always_probe:
         return
     supported = client.call("capabilities")["actions"]
     missing = [setting for feature, setting in required.items() if feature not in supported]
@@ -482,6 +486,10 @@ def release_application(manifest: dict, client: HelperClient, *, commit: str, im
         prepared = builder.plan(repository=repository, tag=tag, platform=platform or build.DEFAULT_PLATFORM,
                                 commit=commit)
         builder.require_clean_tree(allow_untracked=allow_untracked)
+    except build.BuildError as error:
+        raise CommandError(str(error), error.code, details=error.details) from None
+    require_feature_support(manifest, client, always_probe=True)
+    try:
         artifact = builder.build_and_push(prepared)
     except build.BuildError as error:
         raise CommandError(str(error), error.code, details=error.details) from None
