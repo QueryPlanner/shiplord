@@ -233,16 +233,18 @@ class WorkflowTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("actionlint"), "actionlint is required to validate Actions expressions")
     def test_generated_workflows_pass_actionlint(self):
-        for branch in ("main", "release/prod"):
-            value = manifest(github={"repository": "Example/orders", "deployment_branch": branch})
-            for quality in (None, DEFAULT_QUALITY_WORKFLOW):
-                for pin in ({"tooling_ref": REF}, {"tooling_version": "0.2.0"}):
-                    for text in (render_workflow(value, **pin, quality_workflow=quality),
-                                 render_deploy_workflow(value, **pin)):
-                        with self.subTest(branch=branch, quality=quality, pin=pin, text=text.splitlines()[0]):
-                            result = subprocess.run(["actionlint", "-shellcheck=", "-pyflakes=", "-"],
-                                                    input=text, capture_output=True, text=True, timeout=30)
-                            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for template in ("google-adk", "generic"):
+            for branch in ("main", "release/prod"):
+                value = manifest(template=template, github={"repository": "Example/orders", "deployment_branch": branch})
+                for quality in (None, DEFAULT_QUALITY_WORKFLOW):
+                    for pin in ({"tooling_ref": REF}, {"tooling_version": "0.2.0"}):
+                        for text in (render_workflow(value, **pin, quality_workflow=quality),
+                                     render_deploy_workflow(value, **pin)):
+                            with self.subTest(template=template, branch=branch, quality=quality, pin=pin,
+                                              text=text.splitlines()[0]):
+                                result = subprocess.run(["actionlint", "-shellcheck=", "-pyflakes=", "-"],
+                                                        input=text, capture_output=True, text=True, timeout=30)
+                                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for pin in ({"tooling_ref": REF}, {"tooling_version": "0.2.0"}):
             native = render_workflow(native_manifest(), **pin)
             with self.subTest(pin=pin):

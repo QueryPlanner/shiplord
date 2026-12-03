@@ -1454,7 +1454,6 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
     if existing is not None and "github" in existing and repo and repo != existing["github"]["repository"]:
         _fail(f"ship.toml already names {existing['github']['repository']}; edit it first to change repositories",
               2, json_output)
-    template_hint = existing["template"] if existing is not None else (template or "google-adk")
     runtime_hint = existing["runtime"] if existing is not None else (runtime or "docker")
     if not skip_ci:
         if repository is None:
@@ -1467,8 +1466,6 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
                 github.validate_repository(repository)
         except github.GitHubError as error:
             _fail(str(error), error.code, json_output)
-        if template_hint == "generic":
-            _fail("--template generic needs --skip-ci; github setup generates an ADK workflow", 2, json_output)
         if runtime_hint != "docker" and not (directory / github.WORKFLOW_PATH).is_file():
             recorded = (existing or {}).get("github") or {}
             if not (recorded.get("build_command") and recorded.get("binary_path")):

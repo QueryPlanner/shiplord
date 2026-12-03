@@ -262,6 +262,20 @@ class SetupTests(GitHubTestCase):
         self.assertIn('[github]\nrepository = "Example/orders"', (self.project / "ship.toml").read_text())
         self.assertEqual(set(self.state()["workflows"]), {WORKFLOW_PATH, DEPLOY_WORKFLOW_PATH})
 
+    def test_generic_setup_skips_default_quality_workflow_unless_explicitly_requested(self):
+        quality_file = self.project / ".github/workflows/code-quality.yml"
+        quality_file.parent.mkdir(parents=True, exist_ok=True)
+        quality_file.write_text("name: quality\non:\n  workflow_call:\n")
+
+        self.setup_call(manifest=manifest(template="generic"))
+        release_yaml = (self.project / WORKFLOW_PATH).read_text()
+        self.assertNotIn("code-quality.yml", release_yaml)
+
+        self.setup_call(manifest=manifest(template="generic"), quality_workflow=".github/workflows/code-quality.yml",
+                        force_workflow=True)
+        release_yaml_explicit = (self.project / WORKFLOW_PATH).read_text()
+        self.assertIn("code-quality.yml", release_yaml_explicit)
+
     def test_an_unsupported_request_is_refused_before_any_change_for_every_template(self):
         for template in ("google-adk", "generic"):
             with self.subTest(template=template):

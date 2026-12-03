@@ -231,6 +231,13 @@ class FakeHostSequenceTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.host.provision_options["image_repository"], "ghcr.io/example/custom")
 
+    def test_a_generic_application_runs_full_setup_including_ci_and_supports_skip_ci(self):
+        result = self.run_setup("--json", "--template", "generic")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(load_manifest(self.project / "ship.toml")["template"], "generic")
+        self.assertIn("github", self.host.calls)
+        self.assertIn("check-ci", self.host.calls)
+
     def test_a_generic_application_runs_the_local_steps_with_skip_ci(self):
         result = self.run_setup("--json", "--skip-ci", "--template", "generic")
         self.assertEqual(result.exit_code, 0, result.output)
@@ -254,7 +261,6 @@ class FakeHostSequenceTests(unittest.TestCase):
             ([*base, "--repo", "Example/orders", "--env-file", "missing.env", "--json"], 2),
             ([*base, "--repo", "Example/orders", "--env-file", ".env.bad", "--json"], 2),
             ([*base, "--repo", "Example/orders", "--env-file", ".env.empty", "--json"], 2),
-            ([*base, "--repo", "Example/orders", "--template", "generic", "--json"], 2),
             ([*base, "--repo", "Example/orders", "--runtime", "native", "--json"], 2),
             ([*base, "--repo", "Example/orders", "--public-key", "missing.pub", "--json"], 3),
             ([*base, "--skip-ci", "--json"], 2),
