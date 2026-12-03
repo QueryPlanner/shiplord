@@ -1237,7 +1237,8 @@ def _github_setup(manifest: dict, repository: Optional[str], *, json_output: boo
                   tailscale_tags: Optional[str] = None, deployment_branch: Optional[str] = None,
                   quality_workflow: Optional[str] = None, no_quality_workflow: bool = False,
                   force_workflow: bool = False, upgrade_workflow: bool = False,
-                  build_command: Optional[str] = None, binary_path: Optional[str] = None) -> tuple[int, dict]:
+                  build_command: Optional[str] = None, binary_path: Optional[str] = None,
+                  admin: AdminClient | None = None) -> tuple[int, dict]:
     """Create the CI key, secret, variables, and workflow for an application. Shared by `github setup` and `setup`."""
     if quality_workflow is not None and no_quality_workflow:
         raise CommandError("choose either --quality-workflow or --no-quality-workflow")
@@ -1262,11 +1263,16 @@ def _github_setup(manifest: dict, repository: Optional[str], *, json_output: boo
             provision=lambda: github.tailscale_credential(gh, repository, manifest, tags=tags))
     except tailscale.TailscaleError as error:
         raise CommandError(str(error)) from None
-    result = github.github_setup(manifest, repository, project=Path.cwd(), admin=_admin_target(target, json_output), gh=gh,
-                                 admin_target=target, ci_host=ci_host, tooling_ref=tooling_ref, platforms=platforms,
-                                 build_command=build_command, binary_path=binary_path,
-                                 tailscale=settings, deployment_branch=branch, force_workflow=force_workflow,
-                                 quality_workflow=quality_workflow, include_quality=not no_quality_workflow)
+    owned_admin = _admin_target(target, json_output) if admin is None else None
+    try:
+        result = github.github_setup(manifest, repository, project=Path.cwd(), admin=admin or owned_admin, gh=gh,
+                                     admin_target=target, ci_host=ci_host, tooling_ref=tooling_ref, platforms=platforms,
+                                     build_command=build_command, binary_path=binary_path,
+                                     tailscale=settings, deployment_branch=branch, force_workflow=force_workflow,
+                                     quality_workflow=quality_workflow, include_quality=not no_quality_workflow)
+    finally:
+        if owned_admin is not None:
+            owned_admin.close()
     result["tailscale"] = origin
     return 0, result
 
@@ -1439,7 +1445,7 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
         code, result = _github_setup(current, repository, json_output=json_output, interactive=interactive,
                                      ci_host=ci_host, tooling_ref=tooling_ref, platforms=platforms,
                                      tailscale_client_id=tailscale_client_id, tailscale_audience=tailscale_audience,
-                                     tailscale_tags=tailscale_tags, force_workflow=force_workflow)
+                                     tailscale_tags=tailscale_tags, force_workflow=force_workflow, admin=admin())
         state["manifest"] = None  # github setup writes [github] into ship.toml
         return code, result
 
@@ -1469,7 +1475,11 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
             typer.echo(f"Step {index}/{total} {step}: running", err=True)
 
     def action() -> tuple[int, dict]:
-        code, result = setup_module.run_setup(steps, rerun=rerun, report=report)
+        try:
+            code, result = setup_module.run_setup(steps, rerun=rerun, report=report)
+        finally:
+            if state["admin"] is not None:
+                state["admin"].close()
         if not result["ok"] and result.get("error"):
             result["error"] = _recovery_hint(result["error"])
         try:

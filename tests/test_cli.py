@@ -1337,6 +1337,124 @@ class CLIInventoryTests(ServerConfigMixin):
             finally:
                 os.chdir(old_cwd)
 
+    def test_setup_prompts_for_sudo_password_at_most_once_across_all_admin_steps(self):
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+            env_file = root / "app.env"
+            env_file.write_text("API_KEY=secret-val\n")
+            token_file = root / "token.txt"
+            token_file.write_text("ghp_registry_secret\n")
+            pub_key = root / "id_ed25519.pub"
+            pub_key.write_text(public_key_line() + "\n")
+
+            prompts: list[str] = []
+            created_clients: list[AdminClient] = []
+            actions_seen: list[str] = []
+
+            def fake_runner(command: list[str], payload: bytes, timeout: float):
+                if "sudo -n" in command[-1]:
+                    return b"", b"sudo: a password is required\n", 1
+                password, _, frame_bytes = payload.partition(b"\n")
+                self.assertEqual(password, b"one-shot-sudo")
+                req = read_frame(io.BytesIO(frame_bytes))
+                action = req["action"]
+                actions_seen.append(action)
+                if action == "apps":
+                    result = {"applications": []}
+                elif action == "provision":
+                    result = {"application_id": "orders", "deployment_user": "ship-orders",
+                              "host_port": 20000, "changed": {"registration": True}}
+                elif action == "environment":
+                    op = req["arguments"].get("operation")
+                    result = {"keys": [] if op == "keys" else ["API_KEY"], "changed": op == "set"}
+                elif action == "registry":
+                    op = req["arguments"].get("operation")
+                    result = {"registries": [] if op == "list" else [{"registry": "ghcr.io", "username": "bot"}]}
+                else:
+                    result = {}
+                return _frame({"status": "ok", "request_id": req["request_id"], "result": result}), b"", 0
+
+            real_admin_client = cli.AdminClient
+
+            def make_admin(target: str, prompt=None):
+                instance = real_admin_client(target, prompt=lambda text: prompts.append(text) or "one-shot-sudo",
+                                             runner=fake_runner)
+                created_clients.append(instance)
+                return instance
+
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch("shiplord.cli.AdminClient", side_effect=make_admin):
+                    result = CliRunner().invoke(
+                        cli.app,
+                        ["setup", "--skip-ci", "--public-key", str(pub_key),
+                         "--env-file", str(env_file), "--registry-username", "bot",
+                         "--token-file", str(token_file), "--json"],
+                        env=self.env(config),
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertNotIn("one-shot-sudo", result.output)
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(actions_seen, ["apps", "provision", "environment", "environment", "registry", "registry"])
+            self.assertIsNone(created_clients[0]._cached_password)
+
+    def test_setup_shares_single_admin_client_with_github_setup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+
+            created_admins: list[Mock] = []
+            seen_github_admins: list[object] = []
+
+            def fake_admin(target: str, json_output: bool = False):
+                client = Mock()
+                client.close = Mock()
+                created_admins.append(client)
+                return client
+
+            def fake_github_setup(*args, **kwargs):
+                seen_github_admins.append(kwargs["admin"])
+                return {"key": "added"}
+
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch("shiplord.cli._admin_target", side_effect=fake_admin), \
+                     patch("shiplord.cli.commands.server_applications",
+                           return_value=(0, {"applications": [{"application": "orders"}]})), \
+                     patch("shiplord.cli.github.setup_complete", return_value=False), \
+                     patch("shiplord.cli.tailscale.resolve", return_value=({}, "environment")), \
+                     patch("shiplord.cli.github.github_setup", side_effect=fake_github_setup), \
+                     patch("shiplord.cli.github.check_ci", return_value=(0, {"ok": True})):
+                    result = CliRunner().invoke(
+                        cli.app, ["setup", "--repo", "QueryPlanner/orders", "--json"], env=self.env(config))
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(len(created_admins), 1)
+            self.assertEqual(seen_github_admins, [created_admins[0]])
+            created_admins[0].close.assert_called_once()
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}

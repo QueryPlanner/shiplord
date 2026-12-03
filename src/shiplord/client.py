@@ -289,25 +289,55 @@ def submit_and_wait(client: HelperClient, action: str, *, request_id: str, commi
                         lookup_command=lookup_command, **wait_options)
 
 
+def _zero(buffer: bytearray) -> None:
+    """Overwrite and empty a secret byte buffer before dropping the reference."""
+    for index in range(len(buffer)):
+        buffer[index] = 0
+    buffer.clear()
+
+
 class AdminClient:
     """Calls the root-only admin entry point through the administrator's own sudo."""
 
     def __init__(self, server_target: str, prompt: Callable[[str], str] | None = None, runner: Runner = run_ssh):
         self.target, self.prompt, self.runner = server_target, prompt, runner
+        self._cached_password: bytearray | None = None
+
+    def close(self) -> None:
+        if self._cached_password is not None:
+            _zero(self._cached_password)
+            self._cached_password = None
+
+    def __enter__(self) -> AdminClient:
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
 
     def _sudo(self, argv: list[str], payload: bytes, timeout: float) -> tuple[bytes, bytes, int]:
         command = lambda sudo: ssh_command(self.target, shlex.join([*sudo, *argv]))  # noqa: E731
         stdout, stderr, status = self.runner(command(["sudo", "-n"]), payload, timeout)
         needs_password = b"a password is required" in stderr
         if status != 0 and needs_password and not stdout:
-            if self.prompt is None:
-                raise ClientError("sudo authorization is required; run this command from a terminal or configure "
-                                  "passwordless sudo", 3, error_code="authorization_required")
-            password = self.prompt(f"sudo password for {self.target}: ")
-            stdout, stderr, status = self.runner(command(["sudo", "-S", "-p", ""]), password.encode() + b"\n" + payload,
+            if self._cached_password is not None:
+                candidate = self._cached_password
+                fresh = False
+            else:
+                if self.prompt is None:
+                    raise ClientError("sudo authorization is required; run this command from a terminal or configure "
+                                      "passwordless sudo", 3, error_code="authorization_required")
+                candidate = bytearray(self.prompt(f"sudo password for {self.target}: ").encode())
+                fresh = True
+            stdout, stderr, status = self.runner(command(["sudo", "-S", "-p", ""]), bytes(candidate) + b"\n" + payload,
                                                  timeout)
             if status != 0 and not stdout:
+                if fresh:
+                    _zero(candidate)
+                else:
+                    self.close()
                 raise ClientError("sudo did not accept the password or the account may not use sudo", 3)
+            if fresh:
+                self._cached_password = candidate
         elif status != 0 and not stdout:
             raise ClientError(f"sudo failed on the server: {stderr.decode('utf-8', 'replace').strip()[:200]}", 3)
         return stdout, stderr, status
@@ -366,10 +396,10 @@ def bootstrap_server(server_target: str, source: Path, *, prompt: Callable[[str]
     if status != 0 or not _INSTALL_DIRECTORY.fullmatch(directory):
         raise ClientError("could not upload the helper to the server", 3)
     try:
-        admin = AdminClient(server_target, prompt, runner)
-        stdout, _, _ = admin._sudo([SERVER_PYTHON, "-I", "-S", "-B", "-c",  # -B: root must not write bytecode into the upload
-                                    "import sys;sys.path.insert(0,sys.argv[1]);from shiplord.installer import main;main()",
-                                    directory], b"", 300)
+        with AdminClient(server_target, prompt, runner) as admin:
+            stdout, _, _ = admin._sudo([SERVER_PYTHON, "-I", "-S", "-B", "-c",  # -B: root must not write bytecode into the upload
+                                        "import sys;sys.path.insert(0,sys.argv[1]);from shiplord.installer import main;main()",
+                                        directory], b"", 300)
         response = _parse(stdout)
         if response.get("status") != "ok":
             raise ClientError(f"bootstrap failed: {response.get('message', 'unknown error')}", 1)
