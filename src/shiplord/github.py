@@ -527,11 +527,12 @@ def tailscale_credential(gh: GitHub, repository: str, manifest: dict, *, tags: l
         description=f"shiplord: {repository}", transport=transport)
 
 
-def _resolve_quality_workflow(project: Path, requested: str | None, include: bool) -> str | None:
+def _resolve_quality_workflow(project: Path, requested: str | None, include: bool, *,
+                              template: str = "google-adk") -> str | None:
     """The reusable quality workflow to run before deploy, or ``None``.
 
-    Never guessed by the renderer: an explicit request wins, otherwise the conventional file is used only
-    when the project really contains it, so a generated workflow never references a file the user lacks.
+    Never guessed by the renderer: an explicit request wins, otherwise the conventional ADK quality file
+    is used only for non-generic templates when the project really contains it.
     """
     if not include:
         return None
@@ -540,6 +541,8 @@ def _resolve_quality_workflow(project: Path, requested: str | None, include: boo
             return validate_quality_workflow(requested)
         except WorkflowError as error:
             raise GitHubError(str(error), 2, "workflow") from None
+    if template == "generic":
+        return None
     return DEFAULT_QUALITY_WORKFLOW if (project / DEFAULT_QUALITY_WORKFLOW).is_file() else None
 
 
@@ -561,7 +564,8 @@ def _write_workflow(manifest: dict, repository: str, project: Path, state: dict,
             texts = {WORKFLOW_PATH: render_workflow(merged, tooling_ref=ref, tooling_version=version,
                                                     platforms=platforms)}
         else:
-            quality = _resolve_quality_workflow(project, quality_workflow, include_quality)
+            quality = _resolve_quality_workflow(project, quality_workflow, include_quality,
+                                                template=manifest.get("template", "google-adk"))
             texts = {DEPLOY_WORKFLOW_PATH: render_deploy_workflow(merged, tooling_ref=ref, tooling_version=version,
                                                                   platforms=platforms),
                      WORKFLOW_PATH: render_workflow(merged, tooling_ref=ref, tooling_version=version,
