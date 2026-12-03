@@ -115,7 +115,7 @@ class ReadOnlyActionTests(HelperTestCase):
     def test_capabilities_advertise_every_supported_action_without_touching_the_host(self):
         response, code = self.call("capabilities")
         self.assertEqual((code, response["status"]), (0, "ok"))
-        self.assertEqual(response["actions"], ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup", "restore", "docker_storage_v1", "docker_shutdown_v1", "docker_generic_v1", "recover_force_stop_v1", "runtime_knobs_v1"])
+        self.assertEqual(response["actions"], ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup", "restore", "env_keys", "registry_status", "keys_list", "docker_storage_v1", "docker_shutdown_v1", "docker_generic_v1", "recover_force_stop_v1", "runtime_knobs_v1", "app_metadata_v1"])
         self.assertEqual(self.factory_calls, 0)
 
     def test_malformed_arguments_are_rejected_before_any_host_state_is_opened(self):
@@ -701,6 +701,67 @@ class ServeTests(HelperTestCase):
         self.assertEqual((code, response["error"]), (1, "failed"))
         self.assertNotIn("boom", str(response))
         self.assertNotIn(self.temp.name, str(response))
+
+    def test_app_scoped_metadata_actions_return_non_secret_summaries_without_paths(self):
+        import base64
+        from shiplord.keys import KeyStore, parse_public_key
+        from shiplord.layout import deployment_user
+        from tests.test_cli import public_key_line
+
+        layout = self.services.layout
+        (layout.registrations / "orders.json").parent.mkdir(parents=True, exist_ok=True)
+        (layout.registrations / "orders.json").write_text(json.dumps(self.registration))
+        env_dir = layout.environments / "orders"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        (env_dir / "app.env").write_text("Z_KEY=super-secret-z\nA_KEY=super-secret-a\n")
+        (env_dir / "app.env").chmod(0o600)
+        reg_dir = layout.registry_logins / "orders"
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        auth = base64.b64encode(b"pullbot:ghp_topsecret_token_999").decode()
+        (reg_dir / "config.json").write_text(json.dumps({"auths": {"ghcr.io": {"auth": auth}}}))
+        layout.authorized_keys.mkdir(parents=True, exist_ok=True)
+        KeyStore(layout.authorized_keys, "orders", deployment_user("orders")).add(
+            "laptop", parse_public_key(public_key_line()))
+
+        for action, expected_key in (("env_keys", "keys"), ("registry_status", "registries"), ("keys_list", "keys")):
+            encoded, output = io.BytesIO(), io.BytesIO()
+            write_frame(encoded, self.envelope(action))
+            with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+                code = serve(io.BytesIO(encoded.getvalue()), output, lambda: self.services)
+            raw_bytes = output.getvalue()
+            response = read_frame(io.BytesIO(raw_bytes))
+            self.assertEqual((code, response["status"]), (0, "ok"), response)
+            self.assertIn(expected_key, response["result"])
+            self.assertNotIn(b"super-secret-a", raw_bytes)
+            self.assertNotIn(b"super-secret-z", raw_bytes)
+            self.assertNotIn(b"ghp_topsecret_token_999", raw_bytes)
+            self.assertNotIn(self.temp.name.encode(), raw_bytes)
+            if action == "env_keys":
+                self.assertEqual(response["result"]["keys"], ["A_KEY", "Z_KEY"])
+            elif action == "registry_status":
+                self.assertEqual(response["result"]["registries"], [{"registry": "ghcr.io", "username": "pullbot"}])
+            else:
+                self.assertEqual([k["label"] for k in response["result"]["keys"]], ["laptop"])
+
+        # Bad arguments or commit rejected with exit 2 before touching host state.
+        for bad in (self.envelope("env_keys", arguments={"extra": 1}),
+                    self.envelope("registry_status", commit="a" * 40)):
+            encoded, output = io.BytesIO(), io.BytesIO()
+            write_frame(encoded, bad)
+            with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+                code = serve(io.BytesIO(encoded.getvalue()), output, lambda: self.services)
+            self.assertEqual(code, 2)
+
+        # Unreadable env file surfaces a sanitized error (exit 1) without values or paths.
+        (env_dir / "app.env").write_text("NOT A VALID LINE\n")
+        encoded, output = io.BytesIO(), io.BytesIO()
+        write_frame(encoded, self.envelope("env_keys"))
+        with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+            code = serve(io.BytesIO(encoded.getvalue()), output, lambda: self.services)
+        raw_bytes = output.getvalue()
+        response = read_frame(io.BytesIO(raw_bytes))
+        self.assertEqual((code, response["error"]), (1, "failed"))
+        self.assertNotIn(self.temp.name.encode(), raw_bytes)
 
 
 if __name__ == "__main__":

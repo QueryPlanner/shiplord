@@ -349,6 +349,36 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(response["status"], "ok")
         self.assertIn("deploy", response["actions"])
 
+    def test_forced_command_exposes_app_scoped_readonly_metadata_without_secrets(self):
+        self.admin("environment", "orders", {"operation": "set", "text": "API_KEY=real-secret-value\n"})
+        self.admin("registry", "orders", {"operation": "login", "registry": "ghcr.io",
+                                          "username": "pullbot", "token": "ghp_real_pull_token"})
+
+        def helper_call(action: str, app: str = "orders"):
+            buf = io.BytesIO()
+            write_frame(buf, {"version": PROTOCOL_VERSION, "request_id": f"meta-{action}",
+                              "action": action, "application_id": app, "commit": None, "arguments": {}})
+            return self.login("/usr/local/libexec/shiplord-dispatch", stdin=buf.getvalue())
+
+        env_res = helper_call("env_keys")
+        self.assertEqual(env_res.returncode, 0, env_res.stderr)
+        self.assertNotIn(b"real-secret-value", env_res.stdout)
+        self.assertEqual(read_frame(io.BytesIO(env_res.stdout))["result"]["keys"], ["API_KEY"])
+
+        reg_res = helper_call("registry_status")
+        self.assertEqual(reg_res.returncode, 0, reg_res.stderr)
+        self.assertNotIn(b"ghp_real_pull_token", reg_res.stdout)
+        self.assertEqual(read_frame(io.BytesIO(reg_res.stdout))["result"]["registries"],
+                         [{"registry": "ghcr.io", "username": "pullbot"}])
+
+        keys_res = helper_call("keys_list")
+        self.assertEqual(keys_res.returncode, 0, keys_res.stderr)
+        self.assertEqual([k["label"] for k in read_frame(io.BytesIO(keys_res.stdout))["result"]["keys"]], ["laptop"])
+
+        # Cross-application access must be denied with exit 3.
+        other_res = helper_call("env_keys", app="billing")
+        self.assertEqual(other_res.returncode, 3, other_res.stderr)
+
     def test_other_applications_and_server_scope_are_denied_by_the_helper(self):
         for application in ("billing", None):
             with self.subTest(application=application):

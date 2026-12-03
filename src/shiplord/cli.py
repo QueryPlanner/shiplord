@@ -1031,7 +1031,8 @@ def env_diff(from_file: Path = typer.Option(..., "--from-file", help="A KEY=VALU
             text = sys.stdin.read() if str(from_file) == "-" else from_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             raise CommandError("could not read the environment file") from None
-        return commands.diff_environment(manifest, _admin(manifest, json_output), text)
+        return commands.diff_environment(manifest, lambda: _admin(manifest, json_output), text,
+                                         helper=lambda: _helper(manifest))
     _execute(action, json_output, lambda _code, result: output.render_environment_diff(result))
 
 
@@ -1052,7 +1053,9 @@ def env_unset(key: str = typer.Argument(..., metavar="KEY", help="Remove one var
 def env_keys(json_output: bool = typer.Option(False, "--json")) -> None:
     """List the names (never the values) of the configured environment variables."""
     manifest = _manifest(json_output)
-    _execute(lambda: commands.set_environment(manifest, _admin(manifest, json_output), "keys"), json_output,
+    _execute(lambda: commands.set_environment(manifest, lambda: _admin(manifest, json_output), "keys",
+                                              helper=lambda: _helper(manifest)),
+             json_output,
              lambda code, result: output.render_environment(
                  result, f"{manifest['name']} on {manifest['server']}", "keys"))
 
@@ -1164,7 +1167,9 @@ def registry_logout_command(registry: str = typer.Option("ghcr.io", "--registry"
 def registry_status_command(json_output: bool = typer.Option(False, "--json")) -> None:
     """Show which registries have a login (usernames only; tokens are never shown)."""
     manifest = _manifest(json_output)
-    _execute(lambda: commands.registry_other(manifest, _admin(manifest, json_output), "list"), json_output,
+    _execute(lambda: commands.registry_other(manifest, lambda: _admin(manifest, json_output), "list",
+                                             helper=lambda: _helper(manifest)),
+             json_output,
              lambda code, result: output.render_registry(
                  result, f"{manifest['name']} on {manifest['server']}", "list"))
 
@@ -1213,12 +1218,11 @@ def keys_add_command(label: str = typer.Option(..., "--label", help="A short nam
 def keys_list_command(json_output: bool = typer.Option(False, "--json")) -> None:
     """List the labels and fingerprints of the keys that may deploy this application."""
     manifest = _manifest(json_output)
-
-    def action() -> tuple[int, dict]:
-        listed = _admin(manifest, json_output).call("keys", manifest["name"], {"operation": "list"})
-        return 0, {"ok": True, **listed}
-    _execute(action, json_output, lambda code, result: output.render_keys(
-        result, f"{manifest['name']} on {manifest['server']}", "list"))
+    _execute(lambda: commands.list_keys(manifest, lambda: _admin(manifest, json_output),
+                                        helper=lambda: _helper(manifest)),
+             json_output,
+             lambda code, result: output.render_keys(
+                 result, f"{manifest['name']} on {manifest['server']}", "list"))
 
 
 @keys_app.command("remove")
