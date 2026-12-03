@@ -388,3 +388,191 @@ class PreflightTests(unittest.TestCase):
                 os.chdir(current)
         self.assertEqual(refused.exit_code, 2)
         self.assertIn("--repo", json.loads(refused.stdout)["error"])
+
+
+class AuthorizationHandoffAndSkipCiTests(unittest.TestCase):
+    """Issue #163: secret-redacted next_command on authorization_required and one-shot setup --skip-ci."""
+
+    AUTH_ERROR = ClientError(
+        "sudo authorization is required; run this command from a terminal or configure passwordless sudo",
+        3, error_code="authorization_required",
+    )
+
+    def _write_server(self, config: Path, alias: str = "production", ssh: str = "admin@example.com") -> None:
+        directory = config / "shiplord" / "servers"
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for path in (config, directory.parent, directory):
+            path.chmod(0o700)
+        file = directory / f"{alias}.json"
+        file.write_text(json.dumps({"schema_version": 1, "alias": alias, "ssh": ssh}))
+        file.chmod(0o600)
+
+    def test_authorization_required_emits_secret_redacted_next_command_across_admin_commands(self):
+        from shiplord import output
+        from tests.test_cli import public_key_line
+
+        self.assertIsNone(cli._auth_next_command())  # outside Click context returns None
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self._write_server(config, "production", "admin@example.com")
+            env = dict(os.environ, XDG_CONFIG_HOME=str(config))
+            manifest = {
+                "schema_version": 1, "name": "orders", "server": "production", "template": "generic",
+                "runtime": "docker", "http": {"api_domain": "api.example.com", "frontend_origins": [],
+                                              "container_port": 8080, "readiness_path": "/ready"},
+                "resources": {"memory_mb": 512},
+                "deploy": {"readiness_timeout_seconds": 90, "retain_successful_releases": 2},
+                "image": {"repository": "docker.io/acme/orders"},
+            }
+            pub = root / "id.pub"
+            pub.write_text(public_key_line() + "\n")
+            fake_admin = type("AuthFailAdmin", (), {
+                "call": lambda _self, *a, **kw: (_ for _ in ()).throw(self.AUTH_ERROR),
+                "close": lambda _self: None,
+                "__enter__": lambda _self: _self,
+                "__exit__": lambda _self, *a: None,
+            })()
+
+            # 1. apps single server and --all-servers
+            with patch("shiplord.cli.probe_capabilities", return_value={"helper_version": "0.3.0"}), \
+                 patch("shiplord.cli.AdminClient", return_value=fake_admin):
+                res_apps = CliRunner().invoke(cli.app, ["apps", "production", "--json"], env=env)
+                res_all = CliRunner().invoke(cli.app, ["apps", "--all-servers", "--json"], env=env)
+            self.assertEqual(res_apps.exit_code, 3)
+            self.assertEqual(json.loads(res_apps.stdout)["next_command"], "shiplord apps production")
+            self.assertEqual(res_all.exit_code, 3)
+            self.assertEqual(json.loads(res_all.stdout)["servers"][0]["next_command"], "shiplord apps production")
+
+            # 2. server bootstrap --allow-agent-admin
+            with patch("shiplord.cli.bootstrap_server", side_effect=self.AUTH_ERROR):
+                res_boot = CliRunner().invoke(
+                    cli.app, ["server", "bootstrap", "production", "--allow-agent-admin", "--json"], env=env)
+                res_boot_human = CliRunner().invoke(
+                    cli.app, ["server", "bootstrap", "production", "--allow-agent-admin"], env=env)
+            self.assertEqual(res_boot.exit_code, 3)
+            self.assertEqual(json.loads(res_boot.stdout)["next_command"],
+                             "shiplord server bootstrap production --allow-agent-admin")
+            self.assertIn("next: shiplord server bootstrap production --allow-agent-admin", res_boot_human.output)
+
+            # 3. provision, env set KEY=SECRET, env set --from-file -, env generate, registry login --token-stdin, keys add
+            with patch("shiplord.cli._manifest", return_value=manifest), \
+                 patch("shiplord.cli._admin", return_value=fake_admin):
+                res_prov = CliRunner().invoke(cli.app, ["provision", "--public-key", str(pub), "--json"], env=env)
+                res_env_kv = CliRunner().invoke(cli.app, ["env", "set", "API_KEY=super-secret-value", "--json"], env=env)
+                res_env_stdin = CliRunner().invoke(
+                    cli.app, ["env", "set", "--from-file", "-", "--json"], input="DB_PASS=my-secret\n", env=env)
+                res_env_gen = CliRunner().invoke(
+                    cli.app, ["env", "generate", "APP_SECRET", "--bytes", "32", "--json"], env=env)
+                res_reg = CliRunner().invoke(
+                    cli.app, ["registry", "login", "--username", "bot", "--token-stdin", "--json"],
+                    input="ghp_topsecret_token_value\n", env=env)
+                res_keys = CliRunner().invoke(
+                    cli.app, ["keys", "add", "--label", "ci", "--public-key-file", str(pub), "--json"], env=env)
+
+            self.assertEqual(json.loads(res_prov.stdout)["next_command"], f"shiplord provision --public-key {pub}")
+            kv_payload = json.loads(res_env_kv.stdout)
+            self.assertEqual(kv_payload["next_command"], "shiplord env set API_KEY=<value>")
+            self.assertNotIn("super-secret-value", res_env_kv.stdout)
+            stdin_payload = json.loads(res_env_stdin.stdout)
+            self.assertEqual(stdin_payload["next_command"], "shiplord env set --from-file <env-file>")
+            self.assertNotIn("my-secret", res_env_stdin.stdout)
+            self.assertEqual(json.loads(res_env_gen.stdout)["next_command"],
+                             "shiplord env generate APP_SECRET --bytes 32")
+            reg_payload = json.loads(res_reg.stdout)
+            self.assertEqual(reg_payload["next_command"],
+                             "shiplord registry login --username bot --token-stdin")
+            self.assertNotIn("ghp_topsecret_token_value", res_reg.stdout)
+            self.assertIn("shiplord keys add --label ci --public-key-file", json.loads(res_keys.stdout)["next_command"])
+
+            # 4. setup --skip-ci preserves error_code and emits next_command in both JSON and prose (with multi-option)
+            project = root / "proj"
+            project.mkdir()
+            (project / "ship.toml").write_text(
+                'schema_version = 1\nname = "orders"\nserver = "production"\ntemplate = "generic"\n'
+                'runtime = "docker"\n[image]\nrepository = "docker.io/acme/orders"\n'
+                '[http]\napi_domain = "api.example.com"\nfrontend_origins = []\n'
+                'container_port = 8080\nreadiness_path = "/ready"\n[resources]\nmemory_mb = 512\n'
+                '[deploy]\nreadiness_timeout_seconds = 90\nretain_successful_releases = 2\n')
+            host = FakeHost(project)
+            host.fail["provision"] = self.AUTH_ERROR
+            cwd = os.getcwd()
+            try:
+                os.chdir(project)
+                with ExitStack() as stack:
+                    for p in host.patches():
+                        stack.enter_context(p)
+                    res_setup = CliRunner().invoke(
+                        cli.app, ["setup", "--skip-ci", "--frontend", "https://a.example.com", "--json"], env=env)
+                    res_setup_human = CliRunner().invoke(
+                        cli.app, ["setup", "--skip-ci", "--frontend", "https://a.example.com"], env=env)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(res_setup.exit_code, 3, res_setup.output)
+            setup_data = json.loads(res_setup.stdout)
+            self.assertEqual(setup_data["error_code"], "authorization_required")
+            self.assertEqual(setup_data["next_command"],
+                             "shiplord setup --frontend https://a.example.com --skip-ci")
+            self.assertIn("Next: shiplord setup --frontend https://a.example.com --skip-ci", res_setup_human.output)
+
+            # Secondary flag option (e.g. --no-verify-public) is preserved when explicitly passed.
+            with patch("shiplord.cli._manifest", return_value=manifest), \
+                 patch("shiplord.cli._helper", side_effect=self.AUTH_ERROR), \
+                 patch("shiplord.cli.commands.validate_deploy_inputs"), \
+                 patch("shiplord.cli.commands.commit_sequence", return_value=1):
+                res_flag = CliRunner().invoke(
+                    cli.app, ["deploy", "--image", "docker.io/acme/orders@sha256:" + "a" * 64,
+                              "--commit", "b" * 40, "--no-verify-public", "--json"], env=env)
+            self.assertEqual(res_flag.exit_code, 3)
+            self.assertIn("--no-verify-public", json.loads(res_flag.stdout)["next_command"])
+
+    def test_setup_skip_ci_one_shot_across_all_templates_and_existing_image_manifest(self):
+        for case, manifest_extra, args in (
+            ("google-adk", 'template = "google-adk"\nruntime = "docker"\n',
+             ["--repo", "QueryPlanner/orders"]),
+            ("generic", 'template = "generic"\nruntime = "docker"\n[image]\nrepository = "docker.io/acme/orders"\n',
+             []),
+            ("native", 'template = "google-adk"\nruntime = "native"\n', []),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                config = root / "config"
+                self._write_server(config, "production", "admin@example.com")
+                project = root / "orders"
+                project.mkdir()
+                (project / "ship.toml").write_text(
+                    'schema_version = 1\nname = "orders"\nserver = "production"\n' + manifest_extra
+                    + '[http]\napi_domain = "api.example.com"\nfrontend_origins = []\n'
+                    + 'container_port = 8080\n'
+                    + 'readiness_path = "/ready"\n[resources]\nmemory_mb = 512\n'
+                    + '[deploy]\nreadiness_timeout_seconds = 90\nretain_successful_releases = 2\n')
+                env_file = root / ".env"
+                env_file.write_text(ENVIRONMENT)
+                token_file = root / "token"
+                token_file.write_text(TOKEN + "\n")
+                host = FakeHost(project)
+                cwd = os.getcwd()
+                try:
+                    os.chdir(project)
+                    with ExitStack() as stack:
+                        for p in host.patches():
+                            stack.enter_context(p)
+                        res = CliRunner().invoke(
+                            cli.app,
+                            ["setup", "--skip-ci", "--env-file", str(env_file),
+                             "--registry-username", "pullbot", "--token-file", str(token_file),
+                             *args, "--json"],
+                            env=dict(os.environ, XDG_CONFIG_HOME=str(config)),
+                        )
+                finally:
+                    os.chdir(cwd)
+                self.assertEqual(res.exit_code, 0, res.output)
+                data = json.loads(res.stdout)
+                self.assertTrue(data["ok"])
+                self.assertIn("provision", host.calls)
+                self.assertIn("environment", host.calls)
+                self.assertIn("registry", host.calls)
+                self.assertNotIn("github", host.calls)
+                if case == "generic":
+                    self.assertEqual(host.provision_options["image_repository"], "docker.io/acme/orders")

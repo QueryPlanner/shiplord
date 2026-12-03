@@ -74,6 +74,8 @@ def render_failure(result: dict, say: Say | None = None) -> None:
     say(f"error: {result.get('error') or 'the command failed'}")
     if result.get("error_code"):
         say(f"code: {result['error_code']}")
+    if result.get("next_command"):
+        say(f"next: {result['next_command']}")
     if result.get("aliases"):
         say(f"registered servers: {_scalar(result['aliases'])}")
 
@@ -757,3 +759,5 @@ def render_setup(result: dict, say: Say | None = None) -> None:
         say(f"Outcome: stopped at {result.get('failed_step')}")
         if result.get("error"):
             say(f"Error: {result['error']}")
+        if result.get("next_command"):
+            say(f"Next: {result['next_command']}")

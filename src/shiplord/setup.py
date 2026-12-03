@@ -175,8 +175,11 @@ def run_setup(steps: list[Step], *, rerun: bool = False, report: Report | None =
         except (CommandError, ClientError, GitHubError, ConfigurationCancelled, ConfigurationError,
                 ManifestError, ServerError) as error:
             outcomes.append({"step": step.name, "status": "failed", "error": str(error)})
-            return _code_for(error), {"ok": False, "steps": outcomes, "resumed_at": resumed_at,
-                                      "failed_step": step.name, "error": str(error)}
+            payload = {"ok": False, "steps": outcomes, "resumed_at": resumed_at,
+                       "failed_step": step.name, "error": str(error)}
+            if isinstance(error, ClientError) and error.error_code:
+                payload["error_code"] = error.error_code
+            return _code_for(error), payload
         outcomes.append({"step": step.name, "status": "ran" if code == 0 else "failed", "result": result})
         if code:
             return code, {"ok": False, "steps": outcomes, "resumed_at": resumed_at, "failed_step": step.name,
