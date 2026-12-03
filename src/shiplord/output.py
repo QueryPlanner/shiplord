@@ -761,3 +761,22 @@ def render_setup(result: dict, say: Say | None = None) -> None:
             say(f"Error: {result['error']}")
         if result.get("next_command"):
             say(f"Next: {result['next_command']}")
+
+
+def render_agent_guide(result: dict, say: Say | None = None) -> None:
+    """Concise terminal summary of the offline agent guide; pass --json for full machine-readable output."""
+    say = _say(say)
+    say(f"Shiplord agent guide (shiplord {result.get('version', 'unknown')}, "
+        f"protocol {result.get('protocol_version', 1)})")
+    say("Exit codes:")
+    for code, entry in result.get("exit_codes", {}).items():
+        say(f"  {code}: {entry['meaning']}")
+    say("Auth scopes:")
+    for scope, description in result.get("auth_scopes", {}).items():
+        say(f"  {scope}: {description}")
+    commands_list = result.get("commands", [])
+    say(f"Commands ({len(commands_list)}):")
+    for item in commands_list:
+        say(f"  shiplord {item['name']} ({item['auth_scope']})"
+            + (f" - {item['summary']}" if item.get("summary") else ""))
+    say("Pass --json for full options, arguments, and workflow recipes.")

@@ -109,6 +109,19 @@ one variable without rewriting the rest. Preview the key names it would add or r
 appear in your shell history and local process list, so prefer `--from-file` for secrets. Run `shiplord restart` to
 apply the current environment to the running release without a new commit.
 
+## Using with AI coding agents
+
+Shiplord ships an official Agent Skill at [skills/shiplord/SKILL.md](skills/shiplord/SKILL.md) and an offline
+machine-readable command schema:
+
+```sh
+shiplord agent-guide --json
+```
+
+Coding agents can load `skills/shiplord/SKILL.md` or run `shiplord agent-guide --json` to discover the installed
+CLI's exact commands, `local` / `app` / `admin` auth boundaries, exit codes (`0`–`6`), and onboarding workflows
+without inspecting installed source files.
+
 ## Learn more
 
 - [Full guide](docs/guide.md): commands, options, Docker apps, and GitHub Actions.

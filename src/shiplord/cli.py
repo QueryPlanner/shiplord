@@ -17,7 +17,7 @@ from typing import Callable, NoReturn, Optional
 import typer
 
 from . import __version__
-from . import build, commands, github, output, registries, setup as setup_module, tailscale, workflow
+from . import agent_guide, build, commands, github, output, registries, setup as setup_module, tailscale, workflow
 from .client import AdminClient, ClientError, HelperClient, bootstrap_server
 from .commands import CommandError
 from .configure import ConfigurationCancelled, ConfigurationError, configure_application, validate_repository
@@ -1838,6 +1838,16 @@ def github_rotate_key(github_user: Optional[str] = typer.Option(None, "--github-
                                     gh=github.github_client(github_user), admin_target=target)
     _execute(action, json_output, lambda code, result: output.render_github_rotate_key(
         result, f"{manifest['name']} on {manifest['server']}"))
+
+
+@app.command("agent-guide", rich_help_panel="Quick start")
+def agent_guide_command(json_output: bool = typer.Option(False, "--json", help="Output JSON.")) -> None:
+    """Print an offline machine-readable guide of commands, auth scopes, exit codes, and workflows for AI agents."""
+    guide = agent_guide.build_guide(app)
+    if json_output:
+        _emit(guide)
+    else:
+        output.render_agent_guide(guide)
 
 
 def _order_help() -> None:
