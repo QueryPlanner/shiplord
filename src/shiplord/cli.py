@@ -744,6 +744,15 @@ def configure(server: Optional[str] = typer.Option(None, "--server", help="Regis
               image_repository: Optional[str] = typer.Option(
                   None, "--image-repository",
                   help="owner/repository that publishes this app's image (default: from the git remote)."),
+              storage_path: Optional[str] = typer.Option(
+                  None, "--storage-path",
+                  help="Docker only: container mount path for persistent data (e.g. /data)."),
+              readiness_timeout: Optional[int] = typer.Option(
+                  None, "--readiness-timeout", help="Seconds to wait for the readiness check."),
+              shutdown_timeout: Optional[int] = typer.Option(
+                  None, "--shutdown-timeout", help="Docker only: seconds to wait for graceful shutdown."),
+              shutdown_action: Optional[str] = typer.Option(
+                  None, "--shutdown-action", help="Docker only: action when shutdown times out (force or fail)."),
               json_output: bool = typer.Option(False, "--json")) -> None:
     """Create ship.toml in the current directory without overwriting it. At a terminal, missing values are asked."""
     if frontend and no_frontend:
@@ -758,7 +767,9 @@ def configure(server: Optional[str] = typer.Option(None, "--server", help="Regis
     given = {"server": server, "api_domain": api_domain, "name": name, "runtime": runtime, "template": template,
              "origins": list(frontend) if frontend else ([] if no_frontend else None),
              "container_port": container_port, "readiness_path": health_path, "memory_mb": memory,
-             "image_repository": image_repository}
+             "image_repository": image_repository, "storage_path": storage_path,
+             "readiness_timeout_seconds": readiness_timeout, "shutdown_timeout_seconds": shutdown_timeout,
+             "shutdown_timeout_action": shutdown_action}
     directory = Path.cwd()
     interactive = _interactive() and not json_output  # --json never prompts: its output must be deterministic
 
@@ -789,7 +800,15 @@ def configure(server: Optional[str] = typer.Option(None, "--server", help="Regis
               "api_domain": written["http"]["api_domain"], "frontend_origins": written["http"]["frontend_origins"],
               "runtime": written["runtime"], "template": written["template"],
               "container_port": written["http"]["container_port"], "readiness_path": written["http"]["readiness_path"],
-              "memory_mb": written["resources"]["memory_mb"], "registered": registered}
+              "memory_mb": written["resources"]["memory_mb"],
+              "readiness_timeout_seconds": written["deploy"]["readiness_timeout_seconds"],
+              "registered": registered}
+    if "storage" in written:
+        result["storage_path"] = written["storage"]["container_path"]
+    if "shutdown_timeout_seconds" in written["deploy"]:
+        result["shutdown_timeout_seconds"] = written["deploy"]["shutdown_timeout_seconds"]
+    if "shutdown_timeout_action" in written["deploy"]:
+        result["shutdown_timeout_action"] = written["deploy"]["shutdown_timeout_action"]
     if json_output:
         _emit(result)
     else:
@@ -1416,6 +1435,14 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
           container_port: Optional[int] = typer.Option(None, "--container-port"),
           health_path: Optional[str] = typer.Option(None, "--health-path"),
           memory: Optional[int] = typer.Option(None, "--memory", help="Memory limit in MiB."),
+          storage_path: Optional[str] = typer.Option(None, "--storage-path",
+                                                     help="Docker only: persistent storage mount path."),
+          readiness_timeout: Optional[int] = typer.Option(None, "--readiness-timeout",
+                                                          help="Seconds to wait for readiness."),
+          shutdown_timeout: Optional[int] = typer.Option(None, "--shutdown-timeout",
+                                                         help="Docker only: graceful shutdown timeout in seconds."),
+          shutdown_action: Optional[str] = typer.Option(None, "--shutdown-action",
+                                                        help="Docker only: shutdown timeout action (force or fail)."),
           public_key: Optional[Path] = typer.Option(None, "--public-key", help="Public key to register."),
           image_repository: Optional[str] = typer.Option(None, "--image-repository"),
           max_memory_mb: Optional[int] = typer.Option(None, "--max-memory-mb"),
@@ -1512,7 +1539,9 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
     interactive = _interactive() and not json_output and not token_stdin
     given = {"server": server, "api_domain": api_domain, "name": name, "runtime": runtime, "template": template,
              "origins": list(frontend) if frontend else ([] if no_frontend else None),
-             "container_port": container_port, "readiness_path": health_path, "memory_mb": memory}
+             "container_port": container_port, "readiness_path": health_path, "memory_mb": memory,
+             "storage_path": storage_path, "readiness_timeout_seconds": readiness_timeout,
+             "shutdown_timeout_seconds": shutdown_timeout, "shutdown_timeout_action": shutdown_action}
     state: dict = {"manifest": existing, "admin": None}
 
     def manifest() -> dict:
