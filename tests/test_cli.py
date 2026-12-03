@@ -1601,6 +1601,65 @@ class CLIInventoryTests(ServerConfigMixin):
                 with self.assertRaises(CommandError):
                     cli.commands.server_registry_other(None, "logout", registry="ghcr.io", owner="../bad")
 
+    def test_env_generate_cli_validates_locally_and_renders_human_and_json(self):
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+
+            seen: list[dict] = []
+
+            def fake_runner(command: list[str], payload: bytes, timeout: float):
+                req = read_frame(io.BytesIO(payload))
+                seen.append(req)
+                changed = not req["arguments"].get("if_missing", False)
+                return _frame({"status": "ok", "request_id": req["request_id"],
+                               "result": {"key": req["arguments"]["key"], "changed": changed,
+                                          "keys": [req["arguments"]["key"]]}}), b"", 0
+
+            real_admin = cli.AdminClient
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch("shiplord.cli.AdminClient", side_effect=lambda t, prompt=None: real_admin(t, prompt=prompt, runner=fake_runner)):
+                    # Local exit-2 refusals before SSH.
+                    for args in (
+                        ["env", "generate", "PORT", "--json"],
+                        ["env", "generate", "bad-key", "--json"],
+                        ["env", "generate", "MY_SECRET", "--bytes", "8", "--json"],
+                        ["env", "generate", "MY_SECRET", "--bytes", "200", "--json"],
+                        ["env", "generate", "MY_SECRET", "--encoding", "raw", "--json"],
+                    ):
+                        with self.subTest(args=args):
+                            bad = CliRunner().invoke(cli.app, args, env=self.env(config))
+                            self.assertEqual(bad.exit_code, 2, bad.output)
+                    self.assertEqual(seen, [])
+
+                    # Generate new secret (--json) and keep existing (--if-missing human output).
+                    created = CliRunner().invoke(
+                        cli.app, ["env", "generate", "BALLOT_SECRET", "--bytes", "32", "--encoding", "urlsafe", "--json"],
+                        env=self.env(config))
+                    self.assertEqual(created.exit_code, 0, created.output)
+                    data = json.loads(created.stdout)
+                    self.assertEqual((data["ok"], data["key"], data["changed"]), (True, "BALLOT_SECRET", True))
+                    self.assertEqual(seen[0]["arguments"], {"operation": "generate", "key": "BALLOT_SECRET",
+                                                            "bytes": 32, "encoding": "urlsafe", "if_missing": False})
+
+                    kept = CliRunner().invoke(
+                        cli.app, ["env", "generate", "BALLOT_SECRET", "--if-missing"], env=self.env(config))
+                    self.assertEqual(kept.exit_code, 0, kept.output)
+                    self.assertIn("existing variable kept unchanged", kept.stdout)
+            finally:
+                os.chdir(old_cwd)
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}

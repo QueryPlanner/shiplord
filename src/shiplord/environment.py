@@ -149,3 +149,22 @@ def load_environment_file(path: Path) -> dict[str, str] | None:
     """Read a private, trusted environment file; return None when it does not exist."""
     text = load_environment_text(path)
     return None if text is None else parse_environment(text)
+
+
+MIN_GENERATE_BYTES = 16
+MAX_GENERATE_BYTES = 128
+DEFAULT_GENERATE_BYTES = 32
+GENERATE_ENCODINGS = ("hex", "urlsafe")
+
+
+def validate_generate_options(key: object, *, nbytes: object = DEFAULT_GENERATE_BYTES,
+                              encoding: object = "hex", if_missing: object = False) -> tuple[str, int, str, bool]:
+    """Validate options for server-side random secret generation before opening a connection."""
+    name = validate_key(key)
+    if type(nbytes) is not int or not MIN_GENERATE_BYTES <= nbytes <= MAX_GENERATE_BYTES:
+        raise EnvironmentError_(f"--bytes must be an integer between {MIN_GENERATE_BYTES} and {MAX_GENERATE_BYTES}")
+    if not isinstance(encoding, str) or encoding not in GENERATE_ENCODINGS:
+        raise EnvironmentError_("--encoding must be hex or urlsafe")
+    if type(if_missing) is not bool:
+        raise EnvironmentError_("if_missing must be true or false")
+    return name, nbytes, encoding, if_missing

@@ -391,6 +391,17 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(removed["registries"], [])
         self.assertFalse(self.layout.owner_registry_logins.exists())
 
+    def test_environment_generate_writes_private_secret_on_host_without_returning_value(self):
+        created = self.admin("environment", "orders", {"operation": "generate", "key": "SIGNING_KEY",
+                                                       "bytes": 32, "encoding": "hex", "if_missing": False})
+        self.assertTrue(created["changed"])
+        self.assertIn("SIGNING_KEY", created["keys"])
+        env_file = self.layout.environments / "orders" / "app.env"
+        self.assertEqual((env_file.stat().st_uid, env_file.stat().st_mode & 0o777), (0, 0o600))
+        kept = self.admin("environment", "orders", {"operation": "generate", "key": "SIGNING_KEY",
+                                                    "bytes": 32, "encoding": "hex", "if_missing": True})
+        self.assertFalse(kept["changed"])
+
     def test_other_applications_and_server_scope_are_denied_by_the_helper(self):
         for application in ("billing", None):
             with self.subTest(application=application):
