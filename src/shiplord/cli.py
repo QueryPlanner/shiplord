@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import getpass
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -107,8 +109,7 @@ def apps(server: Optional[str] = typer.Argument(None, metavar="SERVER"),
             except (CommandError, ClientError, ManifestError, ServerError) as error:
                 item = {"server": entry["alias"], "ok": False, "applications": [],
                         "error": _inventory_error(error, entry["alias"])}
-                if isinstance(error, ClientError) and error.error_code:
-                    item["error_code"] = error.error_code
+                item.update(_client_error_extras(error, fallback_command=f"shiplord apps {shlex.quote(entry['alias'])}"))
                 results.append(item)
         partial = bool(invalid) or any(not result["ok"] for result in results)
         payload = {"ok": not partial, "partial": partial, "servers": results}
@@ -146,7 +147,7 @@ def apps(server: Optional[str] = typer.Argument(None, metavar="SERVER"),
         code, inventory = _server_inventory(selected, json_output)
     except (CommandError, ClientError, ManifestError, ServerError) as error:
         _fail(_inventory_error(error, selected["alias"]), getattr(error, "code", 3), json_output,
-              **({"error_code": error.error_code} if isinstance(error, ClientError) and error.error_code else {}))
+              **_client_error_extras(error))
     payload = {**inventory, "server": selected["alias"]}
     if invalid:
         payload["invalid_entries"] = invalid
@@ -619,15 +620,73 @@ def _progress(json_output: bool) -> Callable[[str], None]:
     return (lambda phase: None) if json_output else (lambda phase: typer.echo(f"  ... {phase}", err=True))
 
 
+def _current_cli_context():
+    """Return the active Typer/Click context across both Typer <0.27 (click) and >=0.27 (typer._click)."""
+    pkg = typer.Context.__mro__[1].__module__.rpartition(".")[0]
+    globals_mod = importlib.import_module(f"{pkg}.globals")
+    core_mod = importlib.import_module(f"{pkg}.core")
+    return globals_mod.get_current_context(silent=True), core_mod.ParameterSource.COMMANDLINE
+
+
+def _auth_next_command() -> str | None:
+    """Build a copy-pasteable, secret-redacted terminal command from the active CLI context."""
+    ctx, commandline = _current_cli_context()
+    if ctx is None:
+        return None
+    chain: list[str] = []
+    node = ctx
+    while node is not None:
+        if node.info_name:
+            chain.append(node.info_name)
+        node = node.parent
+    chain.reverse()
+    parts = ["shiplord", *chain[1:]] if chain else ["shiplord"]
+    for param in ctx.command.params:
+        if param.name == "json_output" or ctx.get_parameter_source(param.name) != commandline:
+            continue
+        value = ctx.params.get(param.name)
+        if getattr(param, "param_type_name", None) == "argument":
+            if param.name == "assignment" and isinstance(value, str):
+                key, sep, _val = value.partition("=")
+                parts.append(f"{shlex.quote(key)}=<value>" if sep and key else "<KEY=VALUE>")
+            else:
+                parts.append(shlex.quote(str(value)))
+            continue
+        flag = max(param.opts, key=len)
+        if getattr(param, "is_flag", False):
+            if value:
+                parts.append(flag)
+            elif param.secondary_opts:
+                parts.append(max(param.secondary_opts, key=len))
+            continue
+        if param.name == "from_file" and str(value) == "-":
+            parts.extend([flag, "<env-file>"])
+            continue
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            parts.extend([flag, shlex.quote(str(item))])
+    return " ".join(parts)
+
+
+def _client_error_extras(error: Exception, *, fallback_command: str | None = None) -> dict:
+    """Structured error metadata for ClientError, adding a redacted next_command on authorization_required."""
+    extra: dict = {}
+    if isinstance(error, ClientError) and error.error_code:
+        extra["error_code"] = error.error_code
+        if error.error_code == "authorization_required":
+            next_cmd = fallback_command or _auth_next_command()
+            if next_cmd:
+                extra["next_command"] = next_cmd
+    return extra
+
+
 def _execute(action: Callable[[], tuple[int, dict]], json_output: bool,
              human_renderer: Callable[[int, dict], None] | None = None) -> None:
     """Run a command function, print its result, and exit with its code; map known errors to exit codes."""
     try:
         code, result = action()
     except (CommandError, ClientError, github.GitHubError) as error:
-        extra = {}
-        if isinstance(error, ClientError) and error.error_code:
-            extra["error_code"] = error.error_code
+        extra = _client_error_extras(error)
         if isinstance(error, CommandError) and error.details:
             extra.update(error.details)
         _fail(_recovery_hint(str(error)), error.code, json_output, **extra)
@@ -654,7 +713,7 @@ def server_bootstrap(alias: str,
                                   allow_agent_admin=allow_agent_admin)
     except (ClientError, ServerError, ManifestError) as error:
         _fail(_recovery_hint(str(error)), getattr(error, "code", 3), json_output,
-              **({"error_code": error.error_code} if isinstance(error, ClientError) and error.error_code else {}))
+              **_client_error_extras(error))
     payload = {"ok": True, **result}
     if json_output:
         _emit(payload)
@@ -1619,7 +1678,8 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
                 _fail("--runtime native needs github.build_command and github.binary_path in ship.toml, a "
                       f"workflow at {github.WORKFLOW_PATH}, or --skip-ci; `shiplord github setup "
                       "--build-command ... --binary-path ...` records both", 2, json_output)
-    provision_image = image_repository or (f"ghcr.io/{repository.lower()}" if repository else None)
+    existing_image = (existing or {}).get("image", {}).get("repository")
+    provision_image = image_repository or existing_image or (f"ghcr.io/{repository.lower()}" if repository else None)
     if runtime_hint == "docker" and provision_image is None:
         _fail("pass --repo owner/repository or --image-repository so provision knows the image repository",
               2, json_output)
@@ -1716,6 +1776,10 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
                 state["admin"].close()
         if not result["ok"] and result.get("error"):
             result["error"] = _recovery_hint(result["error"])
+        if not result["ok"] and result.get("error_code") == "authorization_required":
+            next_cmd = _auth_next_command()
+            if next_cmd:
+                result["next_command"] = next_cmd
         try:
             current = manifest()
             result = {"application": current["name"], "server": current["server"], **result}
