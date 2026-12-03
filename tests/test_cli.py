@@ -1455,6 +1455,27 @@ class CLIInventoryTests(ServerConfigMixin):
             self.assertEqual(seen_github_admins, [created_admins[0]])
             created_admins[0].close.assert_called_once()
 
+    def test_server_bootstrap_forwards_allow_agent_admin_and_uninstall_renders_it(self):
+        from shiplord.manifest import validate_app_name
+
+        with self.assertRaisesRegex(ManifestError, "reserved"):
+            validate_app_name("admin")
+
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config"
+            self.write_servers(config, ("prod", "admin@prod.example.com"))
+            with patch("shiplord.cli.bootstrap_server",
+                       return_value={"version": "0.3.0-abc", "changed": {"admin_sudoers": True}}) as call:
+                result = CliRunner().invoke(
+                    cli.app, ["server", "bootstrap", "prod", "--allow-agent-admin", "--json"], env=self.env(config))
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertTrue(call.call_args.kwargs["allow_agent_admin"])
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli._render_uninstall({"removed": {"admin_sudoers": True}})
+            self.assertIn("the admin sudoers policy", out.getvalue())
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}

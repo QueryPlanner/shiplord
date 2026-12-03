@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Callable
 
 from .installer import (BOOT_UNIT, BootstrapError, COMPLETE_MARKER, MANAGED_MARKER, SSHD, SYSTEMCTL,
-                        VERSION_PATTERN, _unit_active, _write_atomic, launcher_targets, remove_boot_recovery,
-                        remove_version_tree, sshd_units, wrapper_text)
+                        VERSION_PATTERN, _unit_active, _write_atomic, launcher_targets, parse_managed_admin_sudoers,
+                        remove_boot_recovery, remove_version_tree, sshd_units, wrapper_text)
 from .layout import ETC, Layout
 from .registry import Registry
 from .release_state import HostLock, StateError
@@ -313,6 +313,8 @@ def _retained(layout: Layout, applications: list[str], removed: dict) -> list[st
         notes.append("a launcher that Shiplord did not write")
     if not removed["sshd"] and os.path.lexists(layout.sshd_dropin):
         notes.append("an sshd drop-in that Shiplord did not write")
+    if not removed["admin_sudoers"] and os.path.lexists(layout.admin_sudoers):
+        notes.append("an admin sudoers file that Shiplord did not write")
     if not removed["caddy"]["placeholder"] and os.path.lexists(layout.caddy_root / "ship" / PLACEHOLDER_NAME):
         notes.append("a managed Caddy file that Shiplord did not write")
     if os.path.lexists(layout.lib):
@@ -342,6 +344,9 @@ def uninstall(layout: Layout, system: System, lock: HostLock, caddy: CaddyComman
     unit, socket = _sshd_units(layout, system)  # refuse a host that cannot be reloaded before the first change
     removed = {"caddy": _remove_caddy(layout, lock, caddy)}
     removed["sshd"] = _remove_sshd(layout, system, unit, socket)
+    removed["admin_sudoers"] = _remove_artifact(
+        layout.admin_sudoers, lambda data: parse_managed_admin_sudoers(data, layout) is not None,
+        "the sudoers directory")
     removed["boot_recovery"] = _remove_boot_recovery(layout, system)
     removed["wrappers"] = [path.name for path, launcher in launcher_targets(layout).items()
                            if _remove_artifact(path, lambda data, text=wrapper_text(layout, launcher): data == text,

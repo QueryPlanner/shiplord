@@ -387,7 +387,7 @@ def package_helper(source: Path) -> bytes:
 
 
 def bootstrap_server(server_target: str, source: Path, *, prompt: Callable[[str], str] = getpass.getpass,
-                     runner: Runner = run_ssh) -> dict:
+                     runner: Runner = run_ssh, allow_agent_admin: bool = False) -> dict:
     """Check the server's interpreter, upload the helper, run the installer as root, and remove the upload."""
     require_server_python(runner, server_target)
     stdout, stderr, status = runner(ssh_command(server_target, "umask 077 && d=$(mktemp -d /tmp/shiplord-install.XXXXXXXX)"
@@ -395,11 +395,12 @@ def bootstrap_server(server_target: str, source: Path, *, prompt: Callable[[str]
     directory = stdout.decode("utf-8", "replace").strip()
     if status != 0 or not _INSTALL_DIRECTORY.fullmatch(directory):
         raise ClientError("could not upload the helper to the server", 3)
+    options = _frame({"allow_agent_admin": True}) if allow_agent_admin else b""
     try:
         with AdminClient(server_target, prompt, runner) as admin:
             stdout, _, _ = admin._sudo([SERVER_PYTHON, "-I", "-S", "-B", "-c",  # -B: root must not write bytecode into the upload
                                         "import sys;sys.path.insert(0,sys.argv[1]);from shiplord.installer import main;main()",
-                                        directory], b"", 300)
+                                        directory], options, 300)
         response = _parse(stdout)
         if response.get("status") != "ok":
             raise ClientError(f"bootstrap failed: {response.get('message', 'unknown error')}", 1)

@@ -386,6 +386,14 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(install[0][-1].endswith("/tmp/shiplord-install.Ab12Cd34"))
         self.assertEqual(cleanup[0][-1], "rm -rf -- /tmp/shiplord-install.Ab12Cd34")
 
+    def test_bootstrap_sends_allow_agent_admin_frame_only_when_opted_in(self):
+        result = {"version": "0.3.0-abc", "changed": {"code": True, "admin_sudoers": True}}
+        ssh = server_ssh((b"/tmp/shiplord-install.Ab12Cd34\n", b"", 0),
+                         (frame({"status": "ok", "result": result}), b"", 0), (b"", b"", 0))
+        self.assertEqual(bootstrap_server("appuser@server", self.SOURCE, runner=ssh, allow_agent_admin=True), result)
+        install_payload = ssh.calls[2][1]
+        self.assertEqual(read_frame(io.BytesIO(install_payload)), {"allow_agent_admin": True})
+
     def test_a_failed_install_still_removes_the_upload_and_reports_the_step(self):
         ssh = server_ssh((b"/tmp/shiplord-install.Ab12Cd34\n", b"", 0),
                          (frame({"status": "error", "message": "Caddy is not installed"}), b"", 1), (b"", b"", 0))

@@ -387,6 +387,59 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertNotEqual(as_account("sudo -n /usr/local/sbin/shiplord-host --extra").returncode, 0)
         self.assertNotEqual(as_account("sudo -n /usr/local/sbin/shiplord-admin x").returncode, 0)
 
+    def test_y_allow_agent_admin_sudoers_enforces_exact_zero_arg_policy(self):
+        # Default bootstrap must not install /etc/sudoers.d/shiplord-admin.
+        self.assertFalse(self.layout.admin_sudoers.exists())
+
+        subprocess.run(["useradd", "-m", "-s", "/bin/sh", "agentops"], check=True)
+        self.addCleanup(lambda: subprocess.run(["userdel", "-r", "agentops"], capture_output=True))
+        subprocess.run(["chpasswd"], input=b"agentops:test-password\n", check=True)
+        # Standard Debian/Ubuntu password-required sudo membership (in /etc/sudoers before /etc/sudoers.d).
+        subprocess.run(["usermod", "-aG", "sudo", "agentops"], check=True)
+
+        def as_agentops(cmd: str, *, stdin: bytes = b""):
+            return subprocess.run(["su", "-s", "/bin/sh", "agentops", "-c", cmd],
+                                  input=stdin, capture_output=True, timeout=30)
+
+        # Before opt-in, passwordless shiplord-admin fails.
+        self.assertNotEqual(as_agentops("sudo -n /usr/local/sbin/shiplord-admin").returncode, 0)
+
+        uid = subprocess.run(["id", "-u", "agentops"], capture_output=True, text=True, check=True).stdout.strip()
+        first = bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True,
+                          environ={"SUDO_USER": "agentops", "SUDO_UID": uid})
+        self.assertTrue(first["changed"]["admin_sudoers"])
+        info = self.layout.admin_sudoers.stat()
+        self.assertEqual((info.st_uid, info.st_mode & 0o777), (0, 0o440))
+        self.assertEqual(subprocess.run(["/usr/sbin/visudo", "-cf", str(self.layout.admin_sudoers)],
+                                        capture_output=True).returncode, 0)
+        # Idempotent on repeat run.
+        second = bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True,
+                           environ={"SUDO_USER": "agentops", "SUDO_UID": uid})
+        self.assertFalse(second["changed"]["admin_sudoers"])
+
+        # General sudo and extra-arg shiplord-admin MUST still fail without a password.
+        self.assertNotEqual(as_agentops("sudo -n /bin/true").returncode, 0)
+        self.assertNotEqual(as_agentops("sudo -n /usr/local/sbin/shiplord-admin extra-arg").returncode, 0)
+
+        # Zero-arg shiplord-admin succeeds without a TTY for apps, env keys, and registry list.
+        for action, app_id, args in (
+            ("apps", None, {}),
+            ("environment", "orders", {"operation": "keys"}),
+            ("registry", "orders", {"operation": "list"}),
+        ):
+            payload = io.BytesIO()
+            write_frame(payload, {"version": 1, "request_id": f"agent-{action}", "action": action,
+                                  "application_id": app_id, "commit": None, "arguments": args})
+            res = as_agentops("sudo -n /usr/local/sbin/shiplord-admin", stdin=payload.getvalue())
+            self.assertEqual(res.returncode, 0, res.stderr)
+            resp = read_frame(io.BytesIO(res.stdout))
+            self.assertEqual(resp["status"], "ok", resp)
+
+        # Deep doctor reports admin_sudoers installed and valid.
+        doctor = self.admin("doctor", None, {})
+        self.assertEqual(doctor["checks"]["admin_sudoers"],
+                         {"ok": True, "installed": True, "valid": True, "user": "agentops"})
+
     def test_zz_deprovision_removes_access_and_leaves_a_clean_account_database(self):
         result = self.admin("deprovision", "orders", {})
         self.assertTrue(result["removed"]["account"] and result["removed"]["registration"])
@@ -409,6 +462,8 @@ class HostIntegrationTests(unittest.TestCase):
         with mock.patch("shiplord.admin.SubprocessCaddy", return_value=self.caddy):
             result = self.admin("uninstall", None, {})
         self.assertEqual(result["status"], "uninstalled")
+        self.assertTrue(result["removed"]["admin_sudoers"])
+        self.assertFalse(self.layout.admin_sudoers.exists())
         self.assertIn("the state directory that holds the host lock", result["retained"])
         for path in (self.layout.host, self.layout.admin, self.layout.worker, self.layout.dispatch):
             self.assertFalse(path.exists(), path)
