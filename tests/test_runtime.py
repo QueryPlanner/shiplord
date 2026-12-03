@@ -988,6 +988,92 @@ class StorageMountTests(RuntimeTestCase):
         self.assertEqual(self.runtime._pull_config_dir(reg),
                          self.layout.owner_registry_logins / "ghcr.io" / "example")
 
+    def test_direct_archive_load_revision_enforcement_and_pruned_image_handling(self):
+        import hashlib
+        from tests.test_payload import make_docker_archive
+
+        staging = self.layout.app_state / "orders" / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        good_archive = Path(self.temp.name) / "good.tar"
+        data, image_id = make_docker_archive(good_archive, oci_layout=True)
+        sha = hashlib.sha256(data).hexdigest()
+        direct_rel = release()
+        direct_rel["artifact"] = {"kind": "docker", "source": "archive", "image": image_id,
+                                  "sha256": sha, "size": len(data)}
+        staged = staging / f"{sha}.tar"
+
+        # Missing staged file fails when image is not already loaded.
+        self.docker.results["image inspect"] = CommandResult(1, "No such image")
+        with self.assertRaisesRegex(RuntimeFailure, "missing from staging"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+
+        # Symlinked staged file refused.
+        staged.symlink_to(self.layout.var)
+        with self.assertRaisesRegex(RuntimeFailure, "not trusted"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+        staged.unlink()
+
+        # Corrupt staged file or archive ID mismatch refused before docker load.
+        staged.write_bytes(b"not a tar")
+        with self.assertRaisesRegex(RuntimeFailure, "valid Docker image archive"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+        other_archive = Path(self.temp.name) / "other.tar"
+        other_data, _other_id = make_docker_archive(other_archive, configs=[b'{"architecture":"arm64"}'])
+        staged.write_bytes(other_data)
+        with self.assertRaisesRegex(RuntimeFailure, "does not match the declared image"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+
+        # docker load failure surfaced cleanly.
+        staged.write_bytes(data)
+        self.docker.results["load"] = CommandResult(1, "corrupt tar")
+        with self.assertRaisesRegex(RuntimeFailure, "could not load"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+
+        # docker load succeeds, but image still missing after load -> refused.
+        self.docker.results["load"] = CommandResult(0, "Loaded")
+        with self.assertRaisesRegex(RuntimeFailure, "did not provide"):
+            self.runtime.pull(REGISTRATION, direct_rel)
+
+        # docker tag failure surfaced cleanly.
+        orig_run = self.docker.run
+
+        def inspect_only_config(argv, **kwargs):
+            if argv[1:3] == ["image", "inspect"]:
+                return CommandResult(0, f"linux/amd64|{direct_rel['commit']}|\n") if argv[-1] == image_id \
+                    else CommandResult(1, "No such image")
+            return orig_run(argv, **kwargs)
+
+        self.docker.results["tag"] = CommandResult(1, "tag error")
+        with patch.object(self.docker, "run", side_effect=inspect_only_config):
+            with self.assertRaisesRegex(RuntimeFailure, "could not tag"):
+                self.runtime.pull(REGISTRATION, direct_rel)
+        self.docker.results["tag"] = CommandResult(0, "")
+
+        # Successful load + tag unlinks staged file and tags to shiplord.local/<app>:<hex>.
+        with patch.object(self.docker, "run", side_effect=inspect_only_config):
+            self.runtime.pull(REGISTRATION, direct_rel)
+        self.assertFalse(staged.exists())
+        expected_local = f"shiplord.local/orders:{image_id.removeprefix('sha256:')}"
+        self.assertEqual(self.docker.sub("tag")[-1][1:], ["tag", image_id, expected_local])
+
+        # Already-loaded image skips docker load and cleans any stray staged file.
+        staged.write_bytes(b"stray")
+        self.docker.results["image inspect"] = CommandResult(0, f"linux/amd64|{direct_rel['commit']}|\n")
+        self.runtime.pull(REGISTRATION, direct_rel)
+        self.assertFalse(staged.exists())
+
+        # prepare() requires revision label on direct archives (missing label is refused!).
+        self.docker.results["image inspect"] = CommandResult(0, "linux/amd64||\n")
+        with self.assertRaisesRegex(RuntimeFailure, "missing the org.opencontainers.image.revision"):
+            self.runtime.prepare(REGISTRATION, direct_rel)
+
+        # _ensure_image for pruned direct image raises clear error without calling docker pull.
+        self.docker.calls.clear()
+        self.docker.results["image inspect"] = CommandResult(1, "No such image")
+        with self.assertRaisesRegex(RuntimeFailure, "shiplord release --direct"):
+            self.runtime._ensure_image(REGISTRATION, expected_local, source="archive")
+        self.assertEqual(self.docker.sub("pull"), [])
+
 
 class VolumeDocker(FakeDocker):
     """A daemon whose first volume inspect describes the volume and whose second reports its mountpoint."""

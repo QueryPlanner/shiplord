@@ -571,7 +571,7 @@ class FailureOutputTests(unittest.TestCase):
 
     def test_documented_exit_codes_and_readable_errors(self):
         cases = [
-            ("invalid input", ["deploy"], [], 2, "exactly one of --image and --binary"),
+            ("invalid input", ["deploy"], [], 2, "exactly one of --image, --image-archive, and --binary"),
             ("missing prerequisite", ["provision"], [("shiplord.cli._manifest", {"return_value": dict(MANIFEST)})], 3,
              "could not access the private server configuration directory"),
             ("failed job", ["rollback"],

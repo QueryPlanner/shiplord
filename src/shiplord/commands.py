@@ -10,6 +10,7 @@ import shlex
 import socket
 import ssl
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -22,7 +23,8 @@ from .jobs import valid_job_id
 from .keys import KeyError_, parse_public_key
 from .native import elf_architecture
 from .manifest import GENERIC_DOCKER_FEATURE, MAX_READINESS_SECONDS, RUNTIME_KNOBS_FEATURE
-from .privileged_host import APP_METADATA_FEATURE
+from .payload import MAX_PAYLOAD_BYTES, PayloadError, inspect_image_archive
+from .privileged_host import APP_METADATA_FEATURE, DIRECT_IMAGE_FEATURE
 from .probes import DEFAULT_READY_STATUS
 from .runtime import (DEFAULT_FOLLOW_SECONDS, MAX_LOG_LINES, RuntimeFailure, validate_follow_timeout,
                       validate_since)
@@ -330,6 +332,25 @@ def list_keys(manifest: dict, admin: AdminClient | Callable[[], AdminClient], *,
     return 0, {"ok": True, **result}
 
 
+def docker_archive_artifact(archive: Path) -> dict:
+    """Describe a local Docker image archive (.tar or .tar.gz) after verifying it contains one image."""
+    try:
+        size = archive.stat().st_size
+        digest = hashlib.sha256()
+        with archive.open("rb") as file:
+            while chunk := file.read(1 << 20):
+                digest.update(chunk)
+    except OSError:
+        raise CommandError(f"could not read {archive}") from None
+    if not 1 <= size <= MAX_PAYLOAD_BYTES:
+        raise CommandError("the image archive must be between 1 byte and 1 GiB")
+    try:
+        image = inspect_image_archive(archive)
+    except PayloadError as error:
+        raise CommandError(str(error), 2) from None
+    return {"kind": "docker", "source": "archive", "image": image, "sha256": digest.hexdigest(), "size": size}
+
+
 def _deploy_arguments(manifest: dict, artifact: str | dict, sequence: int, allow_older: bool) -> dict:
     if isinstance(artifact, str):
         if manifest["runtime"] != "docker":
@@ -338,6 +359,9 @@ def _deploy_arguments(manifest: dict, artifact: str | dict, sequence: int, allow
             artifact = {"kind": "docker", "image": registries.validate_pinned(artifact)}
         except registries.RegistryPolicyError as error:
             raise CommandError(str(error)) from None
+    elif artifact.get("kind") == "docker" and artifact.get("source") == "archive":
+        if manifest["runtime"] != "docker":
+            raise CommandError("this manifest is for a native binary; use --binary", 2)
     elif manifest["runtime"] != "native":
         raise CommandError("this manifest is for a Docker image; use --image", 2)
     arguments = {"sequence": sequence, "artifact": artifact, "configuration": manifest}
@@ -382,10 +406,17 @@ def check_public_https(domain: str, path: str, *, ready_status: int = 200, timeo
         sleep(interval)
 
 
-def validate_deploy_inputs(manifest: dict, artifact: str | Path, commit: str) -> dict:
+def validate_deploy_inputs(manifest: dict, artifact: str | Path, commit: str, *,
+                           image_archive: bool = False) -> dict | str:
     """Reject malformed input before any server alias is read or any connection is made; returns the artifact."""
     if not _COMMIT.fullmatch(commit):
         raise CommandError("--commit must be a full 40-character lowercase commit SHA")
+    if image_archive:
+        if manifest["runtime"] != "docker":
+            raise CommandError("this manifest is for a native binary; use --binary", 2)
+        resolved = docker_archive_artifact(artifact)
+        _deploy_arguments(manifest, resolved, 0, False)
+        return resolved
     if isinstance(artifact, Path) and manifest["runtime"] != "native":  # before reading the file
         raise CommandError("this manifest is for a Docker image; use --image", 2)
     resolved = native_artifact(artifact) if isinstance(artifact, Path) else artifact
@@ -443,18 +474,27 @@ def explicit_job_timeout() -> float:
 
 
 def deploy_application(manifest: dict, client: HelperClient, *, image: str | None = None, binary: Path | None = None,
-                       commit: str, sequence: int, request_id: str | None = None, timeout: float | None = None, allow_older: bool = False,
+                       image_archive: Path | None = None, commit: str, sequence: int, request_id: str | None = None,
+                       timeout: float | None = None, allow_older: bool = False,
                        on_progress: Callable[[str], None] = lambda phase: None, verify_public: bool = True,
                        require_public: bool = False, public_check=check_public_https) -> tuple[int, dict]:
-    if (image is None) == (binary is None):
-        raise CommandError("specify exactly one of --image and --binary")
-    artifact = validate_deploy_inputs(manifest, binary if binary is not None else image, commit)
+    sources = sum((image is not None, binary is not None, image_archive is not None))
+    if sources != 1:
+        raise CommandError("specify exactly one of --image, --image-archive, and --binary")
+    if image_archive is not None:
+        artifact = validate_deploy_inputs(manifest, image_archive, commit, image_archive=True)
+        payload_path = image_archive
+        extra_required = {DIRECT_IMAGE_FEATURE: "--image-archive / --direct"}
+    else:
+        artifact = validate_deploy_inputs(manifest, binary if binary is not None else image, commit)
+        payload_path = binary
+        extra_required = None
     arguments = _deploy_arguments(manifest, artifact, sequence, allow_older)
-    require_feature_support(manifest, client)
+    require_feature_support(manifest, client, extra_required=extra_required)
     request_id = request_id or new_request_id("deploy")
     timeout = timeout or job_timeout(manifest)
     outcome = submit_and_wait(client, "deploy", request_id=request_id, commit=commit, arguments=arguments,
-                              timeout=timeout, on_progress=on_progress, payload=binary,
+                              timeout=timeout, on_progress=on_progress, payload=payload_path,
                               lookup_command=status_lookup_command(manifest, request_id))
     result = {"ok": outcome["exit_code"] == 0, "request_id": request_id, "status": outcome["status"],
               "exit_code": outcome["exit_code"], **outcome["detail"]}
@@ -472,16 +512,39 @@ def deploy_application(manifest: dict, client: HelperClient, *, image: str | Non
 
 def release_application(manifest: dict, client: HelperClient, *, commit: str, image_repository: str | None = None,
                         tag: str | None = None, platform: str | None = None, allow_untracked: bool = False,
-                        builder: build.Builder | None = None, **deploy_options) -> tuple[int, dict]:
-    """Build and push this checkout's image, then deploy the pushed digest through the normal deploy path."""
-    repository = image_repository_for(manifest, image_repository)
-    if repository is None:
+                        direct: bool = False, builder: build.Builder | None = None,
+                        **deploy_options) -> tuple[int, dict]:
+    """Build and push this checkout's image (or stream it directly over SSH), then deploy."""
+    if manifest["runtime"] != "docker":
         raise CommandError("`shiplord release` builds a Docker image; use `shiplord deploy --binary` for a native "
                            "application", 2)
+    builder = builder or build.Builder()
+    if direct:
+        if not _COMMIT.fullmatch(commit):
+            raise CommandError("--commit must be a full 40-character lowercase commit SHA")
+        try:
+            prepared = builder.plan(repository="direct", tag=tag or commit,
+                                    platform=platform or build.DEFAULT_PLATFORM, commit=commit)
+            builder.require_clean_tree(allow_untracked=allow_untracked)
+        except build.BuildError as error:
+            raise CommandError(str(error), error.code, details=error.details) from None
+        require_feature_support(manifest, client, always_probe=True,
+                                extra_required={DIRECT_IMAGE_FEATURE: "--direct"})
+        with tempfile.TemporaryDirectory(prefix="shiplord-direct-") as temporary:
+            archive_path = Path(temporary) / f"{commit}.tar.gz"
+            try:
+                artifact = builder.build_archive(prepared, archive_path)
+            except build.BuildError as error:
+                raise CommandError(str(error), error.code, details=error.details) from None
+            if allow_untracked:
+                artifact = {**artifact, "allow_untracked": True}
+            code, result = deploy_application(manifest, client, image_archive=archive_path, commit=commit,
+                                              **deploy_options)
+        return code, {**result, "build": artifact}
+    repository = image_repository_for(manifest, image_repository)
     tag = tag or commit
     # Apply deploy's own rules to the repository and commit before anything is built or pushed.
     validate_deploy_inputs(manifest, f"{repository}@sha256:{'0' * 64}", commit)
-    builder = builder or build.Builder()
     try:
         prepared = builder.plan(repository=repository, tag=tag, platform=platform or build.DEFAULT_PLATFORM,
                                 commit=commit)

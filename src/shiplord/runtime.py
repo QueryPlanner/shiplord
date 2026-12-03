@@ -102,6 +102,15 @@ def _digest(image: str) -> str:
     return image.rpartition("@")[2]
 
 
+def _image_ref(registration: dict, release: dict) -> str:
+    """The Docker image reference to inspect, run, verify, and discard for this release."""
+    artifact = release["artifact"]
+    image = artifact["image"]
+    if artifact.get("source") == "archive" and image.startswith("sha256:"):
+        return f"shiplord.local/{registration['application_id']}:{image.removeprefix('sha256:')}"
+    return image
+
+
 def cpu_limit_arg(cpus: float) -> str:
     """Docker's ``--cpus`` takes a decimal CPU count; a whole number is written without a trailing ``.0``."""
     return str(int(cpus)) if float(cpus).is_integer() else repr(float(cpus))
@@ -284,27 +293,66 @@ class DockerRuntime:
             raise RuntimeFailure(failure, phase)
         raise RuntimeFailure("the image could not be pulled", phase, pulled.output)
 
-    def pull(self, registration: dict, release: dict) -> None:
-        """Fetch the pinned image with this application's own read-only login.
+    def _load_archive(self, registration: dict, release: dict, phase: str = "prepare") -> None:
+        """Load a staged direct Docker image archive into local Docker and remove the staged file once loaded."""
+        artifact = release["artifact"]
+        image = artifact["image"]
+        local_ref = _image_ref(registration, release)
+        staged = self.layout.app_state / registration["application_id"] / "staging" / f"{artifact['sha256']}.tar"
+        if self._inspect_image(local_ref).code == 0:
+            staged.unlink(missing_ok=True)
+            return
+        self._require_free_disk(phase)
+        try:
+            info = os.lstat(staged)
+        except OSError:
+            raise RuntimeFailure("the uploaded image archive is missing from staging", phase) from None
+        if not stat.S_ISREG(info.st_mode) or (os.geteuid() == 0 and info.st_uid != 0):
+            raise RuntimeFailure("the uploaded image archive in staging is not trusted", phase)
+        from .payload import PayloadError, inspect_image_archive_ids
+        try:
+            archive_id, candidates = inspect_image_archive_ids(staged)
+        except PayloadError as error:
+            raise RuntimeFailure(str(error), phase) from None
+        if archive_id != image:
+            raise RuntimeFailure("the staged image archive does not match the declared image", phase)
+        loaded = self._docker(["load", "--input", str(staged)], phase, timeout=PULL_TIMEOUT_SECONDS)
+        if loaded.code != 0:
+            raise RuntimeFailure("docker could not load the uploaded image archive", phase, loaded.output)
+        matched = next((ref for ref in candidates if self._inspect_image(ref).code == 0), None)
+        if matched is None:
+            raise RuntimeFailure("the loaded archive did not provide the declared image", phase)
+        tagged = self._docker(["tag", matched, local_ref], phase)
+        if tagged.code != 0:
+            raise RuntimeFailure("docker could not tag the loaded image archive", phase, tagged.output)
+        staged.unlink(missing_ok=True)
 
-        This is the slow, network-bound step, so the worker runs it before taking the host-wide lock: a slow
-        registry may delay this job, never every other application and every admin command. ``prepare`` verifies
-        the result under the lock and only fetches again when the image is not there at all.
+    def pull(self, registration: dict, release: dict) -> None:
+        """Fetch the pinned image with this application's own read-only login, or load a staged archive.
+
+        This is the slow step, so the worker runs it before taking the host-wide lock: a slow registry or large
+        archive load may delay this job, never every other application and every admin command. ``prepare`` verifies
+        the result under the lock and only fetches/loads again when the image is not there at all.
         """
+        if release["artifact"].get("source") == "archive":
+            self._load_archive(registration, release)
+            return
         self._pull(registration, release["artifact"]["image"])
 
-    def _ensure_image(self, registration: dict, image: str) -> None:
+    def _ensure_image(self, registration: dict, image: str, *, source: str | None = None) -> None:
         """Make the release's image available on this host before anything is stopped.
 
         A deploy has already fetched the candidate in ``prepare``, so a local image is the usual case and costs one
         ``docker image inspect``, never a registry round trip. A restore - or any start after ``docker image prune -a``
-        - fetches the pinned digest with this application's own login while the previous release keeps serving. The
-        fetch's raw output is dropped: it can echo what it was given, and the message already says where the image
-        has to come from.
+        - fetches the pinned digest with this application's own login while the previous release keeps serving. Direct
+        archive images cannot be pulled from a registry, so a pruned image fails clearly without calling ``docker pull``.
         """
         present = self._docker(["image", "inspect", "--format", "{{.Id}}", image], "start")
         if present.code == 0:
             return
+        if source == "archive":
+            raise RuntimeFailure("the direct-deployed image is no longer present on this host; "
+                                 "redeploy with `shiplord release --direct`", "start")
         self._pull(registration, image, "start",
                    f"the release's image could not be fetched from {_registry(image)}; "
                    "the previous release is still running")
@@ -317,7 +365,7 @@ class DockerRuntime:
         still works: the image is fetched here, exactly as before, rather than failing for a reason that is not the
         caller's fault.
         """
-        image = release["artifact"]["image"]
+        image = _image_ref(registration, release)
         self._require_free_disk()  # a nearly full disk must fail the deploy before the running release is touched
         inspect = self._inspect_image(image)
         if inspect.code != 0:
@@ -333,6 +381,8 @@ class DockerRuntime:
         if image_platform != self.platform:
             raise RuntimeFailure(f"the image is {image_platform}, but the server needs {self.platform}", "prepare")
         revision = "" if revision == "<no value>" else revision
+        if release["artifact"].get("source") == "archive" and not revision:
+            raise RuntimeFailure("the uploaded image is missing the org.opencontainers.image.revision label", "prepare")
         if revision and revision != release["commit"]:
             raise RuntimeFailure("the image was built from a different commit than requested", "prepare")
         try:  # every later transition stops the outgoing container first, so refuse this before recording it
@@ -681,8 +731,10 @@ class DockerRuntime:
             custom = load_environment_file(self.layout.environments / registration["application_id"] / "app.env")
         except EnvironmentError_ as error:
             raise RuntimeFailure(f"the environment file is unusable: {error}", "start") from None
+        image_ref = _image_ref(registration, release)
         # Before the running release is touched: a restore must fetch a pruned image while the old one still serves.
-        self._ensure_image(registration, release["artifact"]["image"])
+        self._ensure_image(registration, image_ref,
+                           source=release["artifact"].get("source"))
         self.check_volume(registration, create=True, provenance=provenance)  # before the running release is touched
         self._remove_containers(registration, state)
         timeout, action = policy(config)
@@ -711,7 +763,7 @@ class DockerRuntime:
             argv += ["--env-file", str(self.layout.environments / registration["application_id"] / "app.env")]
         for key, value in _managed_environment(registration, config).items():  # after --env-file, so they win
             argv += ["--env", f"{key}={value}"]
-        argv.append(release["artifact"]["image"])
+        argv.append(image_ref)
         result = self._docker(argv, "start")
         if result.code != 0:
             raise RuntimeFailure("the container could not be started", "start", result.output)
@@ -791,7 +843,7 @@ class DockerRuntime:
             return False
         memory_mb = configuration["resources"]["memory_mb"]
         return ((running, restarting) == ("true", "false")
-                and _digest(image) == _digest(release["artifact"]["image"])
+                and _digest(image) == _digest(_image_ref(registration, release))
                 and actual_policy == policy(configuration)
                 and template == configuration["template"]
                 and mount_list.split().count(expected) == 1
@@ -875,5 +927,5 @@ class DockerRuntime:
 
     def discard(self, registration: dict, release: dict) -> list[str]:
         """Best-effort removal of a release's image after it left the retained set; returns warnings."""
-        result = self._docker(["image", "rm", release["artifact"]["image"]], "cleanup")
+        result = self._docker(["image", "rm", _image_ref(registration, release)], "cleanup")
         return [] if result.code == 0 else ["an old image could not be removed (it may still be in use)"]

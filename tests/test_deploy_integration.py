@@ -857,6 +857,91 @@ class RealDockerDeployTests(unittest.TestCase):
         self.assertEqual((state["current"]["commit"], state["previous"]["commit"]), ("e" * 40, "a" * 40))
         self.assertEqual(state["transaction_id"], "req-e3")
 
+    def test_zzzz_direct_docker_archive_upload_deploy_rollback_and_retention(self):
+        """A registry-free Docker archive streams through serve(), loads via docker load, and rolls back cleanly."""
+        import gzip
+        import hashlib
+        from shiplord.payload import inspect_image_archive
+
+        context = self.base / "direct-fixture"
+        context.mkdir(exist_ok=True)
+        (context / "server.py").write_text(SERVER)
+        (context / "Dockerfile").write_text(DOCKERFILE)
+        (context / "Dockerfile.nolabel").write_text(
+            DOCKERFILE.replace("LABEL org.opencontainers.image.revision=$REVISION\n", "")
+        )
+
+        def build_saved(name: str, mode: str, commit_char: str, *, labeled: bool = True) -> dict:
+            tag = f"shiplord-direct-{self.app}:{name}"
+            commit = commit_char * 40
+            df = context / ("Dockerfile" if labeled else "Dockerfile.nolabel")
+            args = ["build", "-q", "--build-arg", f"VERSION={name}", "--build-arg", f"MODE={mode}",
+                    "--build-arg", f"REVISION={commit}", "-f", str(df), "-t", tag, str(context)]
+            docker(*args)
+            raw_tar = context / f"{name}.tar"
+            gz_tar = context / f"{name}.tar.gz"
+            docker("save", "-o", str(raw_tar), tag)
+            with raw_tar.open("rb") as src, gzip.open(gz_tar, "wb", compresslevel=1) as dst:
+                shutil.copyfileobj(src, dst)
+            raw_tar.unlink()
+            image_id = inspect_image_archive(gz_tar)
+            local_tag = f"shiplord.local/{self.app}:{image_id.removeprefix('sha256:')}"
+            docker("rmi", "-f", tag, check=False)
+            docker("rmi", "-f", image_id, check=False)
+            self.addCleanup(lambda t=tag, lt=local_tag, iid=image_id: docker("rmi", "-f", lt, t, iid, check=False))
+            data = gz_tar.read_bytes()
+            return {"commit": commit, "data": data, "artifact": {
+                "kind": "docker", "source": "archive", "image": image_id,
+                "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+            }}
+
+        v1 = build_saved("direct-v1", "healthy", "1")
+        unlabeled = build_saved("direct-nolabel", "healthy", "2", labeled=False)
+        unhealthy = build_saved("direct-bad", "unhealthy", "3")
+        v2 = build_saved("direct-v2", "healthy", "4")
+
+        reg_path = self.layout.registrations / f"{self.app}.json"
+        registration = json.loads(reg_path.read_text()) if reg_path.exists() else self.register_application()
+        services, _launched = self.helper_services(registration)
+
+        def submit_direct(req_id: str, item: dict, sequence: int):
+            message = {"version": PROTOCOL_VERSION, "request_id": req_id, "action": "deploy",
+                       "application_id": self.app, "commit": item["commit"],
+                       "arguments": {"sequence": sequence, "artifact": item["artifact"],
+                                     "configuration": self.configuration()}}
+            encoded = io.BytesIO()
+            write_frame(encoded, message)
+            encoded.write(item["data"])
+            output = io.BytesIO()
+            code = serve(io.BytesIO(encoded.getvalue()), output, lambda: services)
+            resp = read_frame(io.BytesIO(output.getvalue()))
+            self.assertEqual((code, resp["status"]), (0, "accepted"), resp)
+            exit_code = run_job(services, self.app, req_id)
+            job = self.helper_call(services, "status", f"{req_id}-poll", job_id=req_id)[0]["result"]["job"]
+            return exit_code, job
+
+        code1, job1 = submit_direct("direct-1", v1, 9001)
+        self.assertEqual((code1, job1["outcome"]["status"]), (0, "succeeded"), job1)
+        self.assertEqual(self.get("/version"), "direct-v1")
+        self.assertFalse((self.layout.app_state / self.app / "staging" / f"{v1['artifact']['sha256']}.tar").exists())
+
+        code_nl, job_nl = submit_direct("direct-nolabel", unlabeled, 9002)
+        self.assertEqual((code_nl, job_nl["outcome"]["detail"]["error"]), (1, "prepare_failed"), job_nl)
+        self.assertEqual(self.get("/version"), "direct-v1")
+
+        code_bad, job_bad = submit_direct("direct-bad", unhealthy, 9003)
+        self.assertEqual((code_bad, job_bad["outcome"]["status"]), (5, "rolled_back"), job_bad)
+        self.assertEqual(self.get("/version"), "direct-v1")
+
+        code2, job2 = submit_direct("direct-2", v2, 9004)
+        self.assertEqual((code2, job2["outcome"]["status"]), (0, "succeeded"), job2)
+        self.assertEqual(self.get("/version"), "direct-v2")
+
+        resp_rb, rb_code = self.helper_call(services, "rollback", "direct-rb")
+        self.assertEqual((rb_code, resp_rb["status"]), (0, "accepted"), resp_rb)
+        self.assertEqual(run_job(services, self.app, "direct-rb"), 0)
+        self.assertEqual(self.get("/version"), "direct-v1")
+
 
 if __name__ == "__main__":
     unittest.main()

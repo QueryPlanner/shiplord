@@ -7,13 +7,18 @@ file; the image is then deployed by digest through the normal deploy path.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Callable
+
+from .payload import PayloadError, inspect_image_archive
 
 DEFAULT_PLATFORM = "linux/amd64"
 PLATFORMS = ("linux/amd64", "linux/arm64")
@@ -92,6 +97,15 @@ def build_arguments(prepared: dict, metadata: Path) -> list[str]:
             prepared["context"]]
 
 
+def direct_build_arguments(prepared: dict, archive: Path) -> list[str]:
+    """Build for one server platform, labelled with the revision, exporting a Docker image archive."""
+    return ["docker", "buildx", "build",
+            "--platform", prepared["platform"],
+            "--label", f"{REVISION_LABEL}={prepared['revision']}",
+            "--output", f"type=docker,dest={archive}",
+            prepared["context"]]
+
+
 def _run_docker(argv: list[str], *, timeout: float, stdout=None) -> subprocess.CompletedProcess:
     return subprocess.run(argv, timeout=timeout, check=False, stdout=stdout)
 
@@ -159,3 +173,34 @@ class Builder:
         return {"repository": prepared["repository"], "tag": prepared["tag"], "platform": prepared["platform"],
                 "revision": prepared["revision"], "digest": digest,
                 "image": f"{prepared['repository']}@{digest}"}
+
+    def build_archive(self, prepared: dict, destination: Path) -> dict:
+        """Build a local Docker image archive compressed with gzip, ready to stream over SSH."""
+        with tempfile.TemporaryDirectory(prefix="shiplord-build-") as temporary:
+            raw_tar = Path(temporary) / "image.tar"
+            try:
+                result = self.docker(direct_build_arguments(prepared, raw_tar), timeout=self.timeout, stdout=sys.stderr)
+            except subprocess.TimeoutExpired:
+                raise BuildError("the image build timed out; nothing was deployed", 1) from None
+            except OSError:
+                raise BuildError("could not run docker; install Docker with buildx and retry", 3) from None
+            if result.returncode != 0:
+                raise BuildError(f"the image build failed (docker exit {result.returncode}); nothing was deployed", 1)
+            if not raw_tar.is_file():
+                raise BuildError("docker reported success but wrote no image archive; nothing was deployed", 1)
+            try:
+                with raw_tar.open("rb") as source, gzip.open(destination, "wb", compresslevel=1) as compressed:
+                    shutil.copyfileobj(source, compressed, length=1 << 20)
+                size = destination.stat().st_size
+                digest = hashlib.sha256()
+                with destination.open("rb") as archived:
+                    while chunk := archived.read(1 << 20):
+                        digest.update(chunk)
+            except OSError:
+                raise BuildError("could not package the built image archive; nothing was deployed", 1) from None
+        try:
+            image = inspect_image_archive(destination)
+        except PayloadError as error:
+            raise BuildError(f"built image archive is unusable: {error}; nothing was deployed", 1) from None
+        return {"platform": prepared["platform"], "revision": prepared["revision"], "direct": True,
+                "image": image, "sha256": digest.hexdigest(), "size": size}

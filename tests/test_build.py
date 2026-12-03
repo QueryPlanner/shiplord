@@ -344,6 +344,180 @@ class ReleaseCliTests(unittest.TestCase):
                 deploy.assert_not_called()
                 helper.call.assert_called_once_with("capabilities")
 
+    def test_release_direct_builds_archive_checks_feature_and_deploys_without_registry(self):
+        from unittest.mock import Mock
+        from shiplord.privileged_host import DIRECT_IMAGE_FEATURE
+        from tests.test_payload import make_docker_archive
+
+        # Older helper lacking docker_direct_v1 fails fast with exit 4 BEFORE invoking docker buildx.
+        old_helper = Mock()
+        old_helper.call.return_value = {"actions": ["capabilities", "deploy"]}
+        docker = FakeDocker()
+        with tempfile.TemporaryDirectory() as directory:
+            builder = build.Builder(runner=docker, git_runner=FakeGit(), directory=Path(directory))
+            manifest_no_repo = {"name": "orders", "server": "production", "runtime": "docker"}
+            with patch("shiplord.cli._manifest", return_value=manifest_no_repo), \
+                 patch("shiplord.cli._helper", return_value=old_helper), \
+                 patch("shiplord.cli._head_commit", return_value=COMMIT), \
+                 patch("shiplord.cli.commands.commit_sequence", return_value=1001), \
+                 patch("shiplord.commands.build.Builder", return_value=builder), \
+                 patch("shiplord.cli.commands.deploy_application") as deploy:
+                old_res = CliRunner().invoke(cli.app, ["release", "--direct", "--json"])
+        self.assertEqual(old_res.exit_code, 4, old_res.output)
+        self.assertEqual(docker.calls, [])
+        deploy.assert_not_called()
+
+        # Newer helper with docker_direct_v1 builds tar, gzips it, and passes --image-archive to deploy_application.
+        new_helper = Mock()
+        new_helper.call.return_value = {"actions": ["capabilities", "deploy", DIRECT_IMAGE_FEATURE]}
+        expected_id = {"value": ""}
+
+        def fake_direct_docker(argv, *, timeout, stdout=None):
+            out_opt = argv[argv.index("--output") + 1]
+            dest = Path(out_opt.split("dest=", 1)[1])
+            _data, img_id = make_docker_archive(dest, compress=False)
+            expected_id["value"] = img_id
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            builder = build.Builder(runner=fake_direct_docker, git_runner=FakeGit(stdout="?? tmp.cache\n"),
+                                    directory=Path(directory))
+            manifest_no_repo = {"name": "orders", "server": "production", "runtime": "docker"}
+            deploy_out = {"ok": True, "status": "succeeded", "commit": COMMIT}
+            with patch("shiplord.cli._manifest", return_value=manifest_no_repo), \
+                 patch("shiplord.cli._helper", return_value=new_helper), \
+                 patch("shiplord.cli._head_commit", return_value=COMMIT), \
+                 patch("shiplord.cli.commands.commit_sequence", return_value=1001), \
+                 patch("shiplord.commands.build.Builder", return_value=builder), \
+                 patch("shiplord.cli.commands.deploy_application", return_value=(0, deploy_out)) as deploy:
+                ok_res = CliRunner().invoke(cli.app, ["release", "--direct", "--allow-untracked", "--json"])
+        self.assertEqual(ok_res.exit_code, 0, ok_res.output)
+        payload = json.loads(ok_res.stdout)
+        self.assertTrue(payload["build"]["direct"])
+        self.assertTrue(payload["build"]["allow_untracked"])
+        self.assertEqual(payload["build"]["image"], expected_id["value"])
+        self.assertIsNotNone(deploy.call_args.kwargs["image_archive"])
+
+    def test_build_archive_error_paths_and_deploy_image_archive_cli(self):
+        from unittest.mock import Mock
+        from shiplord import commands
+        from shiplord.privileged_host import DIRECT_IMAGE_FEATURE
+        from tests.test_payload import make_docker_archive
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepared = build.Builder().plan(repository="direct", tag=COMMIT, platform="linux/amd64", commit=COMMIT)
+            dest = root / "out.tar.gz"
+            for runner, code, pattern in (
+                (Mock(side_effect=subprocess.TimeoutExpired(["docker"], 1)), 1, "timed out"),
+                (Mock(side_effect=OSError("no docker")), 3, "could not run docker"),
+                (Mock(return_value=subprocess.CompletedProcess([], 1)), 1, "build failed"),
+                (Mock(return_value=subprocess.CompletedProcess([], 0)), 1, "wrote no image archive"),
+            ):
+                with self.subTest(pattern=pattern), self.assertRaises(build.BuildError) as caught:
+                    build.Builder(runner=runner).build_archive(prepared, dest)
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(pattern, str(caught.exception))
+
+            # Corrupt archive written by docker fails inspection.
+            def write_garbage(argv, *, timeout, stdout=None):
+                Path(argv[argv.index("--output") + 1].split("dest=", 1)[1]).write_bytes(b"not tar")
+                return subprocess.CompletedProcess(argv, 0)
+
+            with self.assertRaisesRegex(build.BuildError, "unusable"):
+                build.Builder(runner=write_garbage).build_archive(prepared, dest)
+
+            # Unwritable archive destination raises BuildError without deploying.
+            def write_valid_tar(argv, *, timeout, stdout=None):
+                make_docker_archive(Path(argv[argv.index("--output") + 1].split("dest=", 1)[1]), compress=False)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with self.assertRaisesRegex(build.BuildError, "could not package"):
+                build.Builder(runner=write_valid_tar).build_archive(prepared, root / "missing-dir" / "out.tar.gz")
+
+            # docker_archive_artifact & deploy_application edge-case validations.
+            with self.assertRaisesRegex(commands.CommandError, "could not read"):
+                commands.docker_archive_artifact(root / "does-not-exist.tar.gz")
+            empty_file = root / "empty.tar.gz"
+            empty_file.write_bytes(b"")
+            with self.assertRaisesRegex(commands.CommandError, "between 1 byte"):
+                commands.docker_archive_artifact(empty_file)
+            bad_file = root / "bad.tar.gz"
+            bad_file.write_bytes(b"not a tar")
+            with self.assertRaises(commands.CommandError) as bad_err:
+                commands.docker_archive_artifact(bad_file)
+            self.assertEqual(bad_err.exception.code, 2)
+
+            # Deploy --image-archive CLI paths.
+            archive = root / "app.tar.gz"
+            _data, img_id = make_docker_archive(archive, compress=True)
+            native_manifest = self.manifest(runtime="native")
+            docker_manifest = self.manifest(runtime="docker")
+
+            with self.assertRaisesRegex(commands.CommandError, "native binary"):
+                commands._deploy_arguments(native_manifest, {"kind": "docker", "source": "archive", "image": img_id},
+                                           1, False)
+            with self.assertRaisesRegex(commands.CommandError, "specify exactly one"):
+                commands.deploy_application(docker_manifest, Mock(), commit=COMMIT, sequence=1)
+
+            # release_application(direct=True) error paths.
+            with self.assertRaisesRegex(commands.CommandError, "40-character"):
+                commands.release_application(docker_manifest, Mock(), commit="bad", direct=True)
+            dirty_builder = build.Builder(git_runner=FakeGit(stdout=" M src/app.py\n"))
+            with self.assertRaises(commands.CommandError) as dirty_err:
+                commands.release_application(docker_manifest, Mock(), commit=COMMIT, direct=True,
+                                             builder=dirty_builder)
+            self.assertEqual(dirty_err.exception.details["dirty_paths"], ["src/app.py"])
+            failing_builder = build.Builder(runner=Mock(return_value=subprocess.CompletedProcess([], 1)),
+                                            git_runner=FakeGit())
+            ok_helper = Mock()
+            ok_helper.call.return_value = {"actions": ["capabilities", "deploy", DIRECT_IMAGE_FEATURE]}
+            with self.assertRaisesRegex(commands.CommandError, "build failed"):
+                commands.release_application(docker_manifest, ok_helper, commit=COMMIT, direct=True,
+                                             builder=failing_builder)
+
+            # Conflicting artifact flags -> exit 2.
+            self.assertEqual(CliRunner().invoke(
+                cli.app, ["deploy", "--image-archive", str(archive), "--image", f"{REPOSITORY}@{DIGEST}", "--json"]
+            ).exit_code, 2)
+
+            # Native manifest rejects --image-archive before SSH.
+            with patch("shiplord.cli._manifest", return_value=native_manifest):
+                res_nat = CliRunner().invoke(cli.app, ["deploy", "--image-archive", str(archive),
+                                                       "--commit", COMMIT, "--json"])
+            self.assertEqual(res_nat.exit_code, 2, res_nat.output)
+
+            # Valid archive deploys through submit_and_wait with payload=archive.
+            helper = Mock()
+            helper.call.return_value = {"actions": ["capabilities", "deploy", DIRECT_IMAGE_FEATURE]}
+            outcome = {"status": "succeeded", "exit_code": 0, "detail": {"release": {"commit": COMMIT, "artifact": img_id}}}
+            full_manifest = {
+                "schema_version": 1, "name": "orders", "server": "production", "template": "generic",
+                "runtime": "docker", "http": {"api_domain": "orders.example.com", "frontend_origins": [],
+                                              "container_port": 8080, "readiness_path": "/ready"},
+                "resources": {"memory_mb": 512},
+                "deploy": {"readiness_timeout_seconds": 90, "retain_successful_releases": 2},
+            }
+            helper.call.return_value = {"actions": ["capabilities", "deploy", "docker_generic_v1", DIRECT_IMAGE_FEATURE]}
+            with patch("shiplord.cli._manifest", return_value=full_manifest), \
+                 patch("shiplord.cli._helper", return_value=helper), \
+                 patch("shiplord.commands.commit_sequence", return_value=1001), \
+                 patch("shiplord.commands.submit_and_wait", return_value=outcome) as submit:
+                res_ok = CliRunner().invoke(
+                    cli.app, ["deploy", "--image-archive", str(archive), "--commit", COMMIT,
+                              "--no-verify-public", "--json"])
+            self.assertEqual(res_ok.exit_code, 0, res_ok.output)
+            self.assertEqual(submit.call_args.kwargs["payload"], archive)
+            self.assertEqual(submit.call_args.kwargs["arguments"]["artifact"]["image"], img_id)
+
+            # Standard registry image path still passes payload=None.
+            with patch("shiplord.commands.submit_and_wait", return_value=outcome) as submit_reg:
+                code_reg, _res_reg = commands.deploy_application(
+                    full_manifest, helper, image=f"{REPOSITORY}@{DIGEST}", commit=COMMIT,
+                    sequence=1002, verify_public=False)
+            self.assertEqual(code_reg, 0)
+            self.assertIsNone(submit_reg.call_args.kwargs["payload"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from .framing import read_frame, write_frame
 from .host import HostDeadline, extend_deadline, run_timed
 from .jobs import MAX_PENDING_JOBS, JobError, valid_job_id
 from .native import host_architecture
-from .payload import PayloadError, discard_upload, receive_payload
+from .payload import PayloadError, discard_upload, receive_image_archive, receive_payload
 from .manifest import GENERIC_DOCKER_FEATURE, ManifestError, RUNTIME_KNOBS_FEATURE
 from .protocol import PROTOCOL_VERSION, ProtocolError, validate_request
 from .release_state import StateError
@@ -32,11 +32,12 @@ MAX_NATIVE_BYTES = 1024 * 1024 * 1024
 UPLOAD_MINIMUM_RATE = 131072  # bytes per second the upload must sustain to finish in time
 UPLOAD_DEADLINE_CAP_SECONDS = 3600
 APP_METADATA_FEATURE = "app_metadata_v1"
+DIRECT_IMAGE_FEATURE = "docker_direct_v1"
 ACTIONS = ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup",
            "restore", "env_keys", "registry_status", "keys_list"]
 # Optional features are advertised in the same list: an older client rejects unknown response fields, but accepts any extra name.
 FEATURES = [STORAGE_FEATURE, SHUTDOWN_FEATURE, GENERIC_DOCKER_FEATURE, FORCE_STOP_FEATURE, RUNTIME_KNOBS_FEATURE,
-            APP_METADATA_FEATURE]
+            APP_METADATA_FEATURE, DIRECT_IMAGE_FEATURE]
 
 
 class _UploadRejected(Exception):
@@ -201,6 +202,8 @@ def _prepare(request: dict, destination: BinaryIO | None = None):
         artifact = payload["artifact"]
         if isinstance(artifact, dict) and artifact.get("kind") == "native":
             return (lambda session, source: _submit_native(session, request, payload, source)), True
+        if isinstance(artifact, dict) and artifact.get("kind") == "docker" and artifact.get("source") == "archive":
+            return (lambda session, source: _submit_docker_archive(session, request, payload, source)), True
         return (lambda session, source: _submit(session, request, "deploy", payload)), False
     if action == "backup":
         _arguments(request, set())
@@ -298,6 +301,31 @@ def _submit_native(session: "AppSession", request: dict, payload: dict, source: 
                  "message": str(error)}, 2)
 
 
+def _submit_docker_archive(session: "AppSession", request: dict, payload: dict, source: BinaryIO) -> tuple[dict, int]:
+    """A registry-free Docker deploy: the image archive follows the request frame on the same stream."""
+    artifact = payload["artifact"]
+    size = artifact.get("size")
+    if type(size) is not int or not 1 <= size <= MAX_NATIVE_BYTES:
+        raise ProtocolError("invalid artifact size")
+    extend_deadline(min(UPLOAD_DEADLINE_CAP_SECONDS, 30 + size / UPLOAD_MINIMUM_RATE))
+
+    def upload() -> None:
+        try:
+            receive_image_archive(
+                source, size, artifact.get("sha256"),
+                session.services.layout.app_state / session.application_id / "staging",
+                expected_image=artifact.get("image"),
+            )
+        except PayloadError as error:
+            raise _UploadRejected(str(error)) from None
+
+    try:
+        return _submit(session, request, "deploy", payload, upload=upload, discard=lambda: discard_upload(source, size))
+    except _UploadRejected as error:
+        return ({"status": "error", "request_id": request["request_id"], "error": "invalid_payload",
+                 "message": str(error)}, 2)
+
+
 def _job(session: AppSession, job_id: str | None) -> dict | None:
     if job_id is None:
         return None
@@ -324,9 +352,11 @@ def dispatch(request: dict, registration: dict, services_factory: Callable[[], H
 
 
 def _expects_payload(request: dict) -> bool:
-    """Only a native deploy may send bytes after its request frame."""
+    """Native deploys and direct Docker archive deploys send bytes after their request frame."""
     artifact = request["arguments"].get("artifact") if request["action"] == "deploy" else None
-    return isinstance(artifact, dict) and artifact.get("kind") == "native"
+    if not isinstance(artifact, dict):
+        return False
+    return artifact.get("kind") == "native" or (artifact.get("kind") == "docker" and artifact.get("source") == "archive")
 
 
 def _production_services() -> "HostServices":

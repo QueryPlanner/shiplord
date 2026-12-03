@@ -853,6 +853,8 @@ def _head_commit(hint: str = "pass --commit") -> str:
 
 @app.command(rich_help_panel="Quick start")
 def deploy(image: Optional[str] = typer.Option(None, "--image", help="Immutable image: registry/name@sha256:<digest>."),
+           image_archive: Optional[Path] = typer.Option(
+               None, "--image-archive", help="Docker image archive (.tar or .tar.gz) to stream over SSH."),
            binary: Optional[Path] = typer.Option(None, "--binary"), commit: Optional[str] = typer.Option(None, "--commit"),
            sequence: Optional[int] = typer.Option(None, "--sequence", help="Release ordering key; default: the commit time.",
                                                   rich_help_panel="Advanced options"),
@@ -866,15 +868,18 @@ def deploy(image: Optional[str] = typer.Option(None, "--image", help="Immutable 
                                               rich_help_panel="Advanced options"),
            json_output: bool = typer.Option(False, "--json")) -> None:
     """Deploy an already built artifact; nothing is built or pushed."""
-    if (image is None) == (binary is None):
-        _fail("specify exactly one of --image and --binary", 2, json_output)
+    if sum((image is not None, image_archive is not None, binary is not None)) != 1:
+        _fail("specify exactly one of --image, --image-archive, and --binary", 2, json_output)
     manifest = _manifest(json_output)
 
     def action() -> tuple[int, dict]:
         sha = commit or _head_commit()
-        commands.validate_deploy_inputs(manifest, binary if binary is not None else image, sha)
+        if image_archive is not None:
+            commands.validate_deploy_inputs(manifest, image_archive, sha, image_archive=True)
+        else:
+            commands.validate_deploy_inputs(manifest, binary if binary is not None else image, sha)
         return commands.deploy_application(
-            manifest, _helper(manifest), image=image, binary=binary, commit=sha,
+            manifest, _helper(manifest), image=image, image_archive=image_archive, binary=binary, commit=sha,
             sequence=commands.commit_sequence(sha, sequence),
             request_id=request_id, timeout=timeout, allow_older=allow_older, on_progress=_progress(json_output),
             verify_public=verify_public, require_public=require_public)
@@ -888,6 +893,9 @@ def release(image_repository: Optional[str] = typer.Option(None, "--image-reposi
             tag: Optional[str] = typer.Option(None, "--tag", help="Image tag to push (default: the commit SHA)."),
             platform: str = typer.Option(build.DEFAULT_PLATFORM, "--platform",
                                          help="Server platform: linux/amd64 or linux/arm64."),
+            direct: bool = typer.Option(
+                False, "--direct",
+                help="Stream the built Docker image archive over SSH without using a container registry."),
             sequence: Optional[int] = typer.Option(None, "--sequence",
                                                    help="Release ordering key; default: the commit time.",
                                                    rich_help_panel="Advanced options"),
@@ -906,14 +914,14 @@ def release(image_repository: Optional[str] = typer.Option(None, "--image-reposi
             verify_public: bool = typer.Option(True, "--verify-public/--no-verify-public",
                                                rich_help_panel="Advanced options"),
             json_output: bool = typer.Option(False, "--json")) -> None:
-    """Build and push this checkout's image, then deploy the pushed digest."""
+    """Build and push this checkout's image (or stream directly with --direct), then deploy."""
     manifest = _manifest(json_output)
 
     def action() -> tuple[int, dict]:
         commit = _head_commit("run `shiplord release` inside the application's Git repository")
         return commands.release_application(
             manifest, _helper(manifest), commit=commit, image_repository=image_repository, tag=tag, platform=platform,
-            allow_untracked=allow_untracked, sequence=commands.commit_sequence(commit, sequence),
+            allow_untracked=allow_untracked, direct=direct, sequence=commands.commit_sequence(commit, sequence),
             request_id=request_id, timeout=timeout, allow_older=allow_older, on_progress=_progress(json_output),
             verify_public=verify_public, require_public=require_public)
     _execute(action, json_output, lambda code, result: output.render_operation(
