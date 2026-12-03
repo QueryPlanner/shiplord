@@ -379,6 +379,18 @@ class HostIntegrationTests(unittest.TestCase):
         other_res = helper_call("env_keys", app="billing")
         self.assertEqual(other_res.returncode, 3, other_res.stderr)
 
+    def test_server_registry_owner_login_persists_with_0600_and_cleans_on_logout(self):
+        added = self.admin("server_registry", None, {"operation": "login", "registry": "ghcr.io",
+                                                     "owner": "Example", "username": "ownerbot",
+                                                     "token": "ghp_owner_real_token"})
+        self.assertEqual(added["registries"], [{"registry": "ghcr.io", "owner": "example", "username": "ownerbot"}])
+        cfg = self.layout.owner_registry_logins / "ghcr.io" / "example" / "config.json"
+        self.assertEqual((cfg.stat().st_uid, cfg.stat().st_mode & 0o777), (0, 0o600))
+        removed = self.admin("server_registry", None, {"operation": "logout", "registry": "ghcr.io",
+                                                       "owner": "example"})
+        self.assertEqual(removed["registries"], [])
+        self.assertFalse(self.layout.owner_registry_logins.exists())
+
     def test_other_applications_and_server_scope_are_denied_by_the_helper(self):
         for application in ("billing", None):
             with self.subTest(application=application):

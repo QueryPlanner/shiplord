@@ -33,6 +33,9 @@ from .transport import TransportError, probe_capabilities
 
 app = typer.Typer(no_args_is_help=True, help="Create, provision, and ship applications to a server.")
 server_app = typer.Typer(no_args_is_help=True, help="Manage servers.")
+server_registry_app = typer.Typer(no_args_is_help=True,
+                                  help="Manage owner-scoped default read-only registry logins on a server.")
+server_app.add_typer(server_registry_app, name="registry")
 github_app = typer.Typer(no_args_is_help=True, help="Configure GitHub Actions deployments.")
 keys_app = typer.Typer(no_args_is_help=True, help="Manage the SSH keys that may deploy this application.")
 env_app = typer.Typer(no_args_is_help=True, help="Manage an application's runtime environment on the server.")
@@ -607,6 +610,59 @@ def _render_uninstall(result: dict) -> None:
     if result.get("note"):
         typer.echo(str(result["note"]))
     typer.echo("Run `shiplord server bootstrap` to install the helper again.")
+
+
+@server_registry_app.command("login")
+def server_registry_login_command(
+        alias: str,
+        owner: str = typer.Option(..., "--owner", help="Registry owner or namespace (e.g. GitHub user/org)."),
+        username: str = typer.Option(..., "--username"),
+        token_file: Optional[Path] = typer.Option(None, "--token-file", help="File holding the token."),
+        token_stdin: bool = typer.Option(False, "--token-stdin", help="Read the token from stdin."),
+        registry: str = typer.Option("ghcr.io", "--registry",
+                                     help="Registry host: ghcr.io (default) or docker.io."),
+        json_output: bool = typer.Option(False, "--json")) -> None:
+    """Store an owner-scoped default read-only pull login on a server. The token is never taken from argv."""
+    def action() -> tuple[int, dict]:
+        if token_stdin == (token_file is not None):
+            raise CommandError("provide the token with exactly one of --token-file and --token-stdin")
+        try:
+            token = (sys.stdin.read() if token_stdin else token_file.read_text(encoding="utf-8")).strip()
+        except (OSError, UnicodeDecodeError):
+            raise CommandError("could not read the token") from None
+        commands.validate_owner_registry_login(registry, owner, username, token)
+        with _admin_target(load_server(alias), json_output) as admin:
+            return commands.server_registry_login(admin, registry=registry, owner=owner, username=username, token=token)
+    _execute(action, json_output, lambda code, result: output.render_registry(result, f"server {alias}", "login"))
+
+
+@server_registry_app.command("status")
+def server_registry_status_command(alias: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    """List configured owner-scoped default registry logins on a server (usernames only)."""
+    def action() -> tuple[int, dict]:
+        with _admin_target(load_server(alias), json_output) as admin:
+            return commands.server_registry_other(admin, "list")
+    _execute(action, json_output, lambda code, result: output.render_registry(result, f"server {alias}", "list"))
+
+
+@server_registry_app.command("logout")
+def server_registry_logout_command(
+        alias: str,
+        owner: str = typer.Option(..., "--owner", help="Registry owner or namespace to remove."),
+        registry: str = typer.Option("ghcr.io", "--registry",
+                                     help="Registry host: ghcr.io (default) or docker.io."),
+        json_output: bool = typer.Option(False, "--json")) -> None:
+    """Remove an owner-scoped default registry login from a server."""
+    def action() -> tuple[int, dict]:
+        try:
+            from . import registries as _registries
+            _registries.validate_host(registry)
+            _registries.validate_owner(owner)
+        except _registries.RegistryPolicyError as error:
+            raise CommandError(str(error)) from None
+        with _admin_target(load_server(alias), json_output) as admin:
+            return commands.server_registry_other(admin, "logout", registry=registry, owner=owner)
+    _execute(action, json_output, lambda code, result: output.render_registry(result, f"server {alias}", "logout"))
 
 
 @server_app.command("uninstall", rich_help_panel="Administration")

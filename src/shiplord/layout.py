@@ -72,6 +72,8 @@ class Layout:
     @property
     def registry_logins(self) -> Path: return self.path(ETC + "/docker")
     @property
+    def owner_registry_logins(self) -> Path: return self.registry_logins / "_owners"
+    @property
     def authorized_keys(self) -> Path: return self.path(ETC + "/authorized_keys")
     @property
     def var(self) -> Path: return self.path(VAR)
