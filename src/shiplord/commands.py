@@ -45,9 +45,10 @@ _MINIMUM_INVENTORY = tuple(int(part) for part in MINIMUM_INVENTORY_HELPER_VERSIO
 class CommandError(Exception):
     """A command cannot proceed; ``code`` is the CLI exit status (2 invalid input, 3 prerequisite)."""
 
-    def __init__(self, message: str, code: int = 2):
+    def __init__(self, message: str, code: int = 2, *, details: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.details = dict(details) if details else {}
 
 
 def read_public_key(path: Path | None, home: Path | None = None) -> tuple[str, str]:
@@ -466,8 +467,8 @@ def deploy_application(manifest: dict, client: HelperClient, *, image: str | Non
 
 
 def release_application(manifest: dict, client: HelperClient, *, commit: str, image_repository: str | None = None,
-                        tag: str | None = None, platform: str | None = None, builder: build.Builder | None = None,
-                        **deploy_options) -> tuple[int, dict]:
+                        tag: str | None = None, platform: str | None = None, allow_untracked: bool = False,
+                        builder: build.Builder | None = None, **deploy_options) -> tuple[int, dict]:
     """Build and push this checkout's image, then deploy the pushed digest through the normal deploy path."""
     repository = image_repository_for(manifest, image_repository)
     if repository is None:
@@ -480,10 +481,12 @@ def release_application(manifest: dict, client: HelperClient, *, commit: str, im
     try:
         prepared = builder.plan(repository=repository, tag=tag, platform=platform or build.DEFAULT_PLATFORM,
                                 commit=commit)
-        builder.require_clean_tree()
+        builder.require_clean_tree(allow_untracked=allow_untracked)
         artifact = builder.build_and_push(prepared)
     except build.BuildError as error:
-        raise CommandError(str(error), error.code) from None
+        raise CommandError(str(error), error.code, details=error.details) from None
+    if allow_untracked:
+        artifact = {**artifact, "allow_untracked": True}
     code, result = deploy_application(manifest, client, image=artifact["image"], commit=commit, **deploy_options)
     return code, {**result, "build": artifact}
 

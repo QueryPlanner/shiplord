@@ -60,7 +60,8 @@ class BuilderTests(unittest.TestCase):
             builder.require_clean_tree()
         self.assertEqual(caught.exception.code, 2)
         self.assertIn("uncommitted changes", str(caught.exception))
-        self.assertNotIn("ship.toml", str(caught.exception))
+        self.assertIn("ship.toml", str(caught.exception))
+        self.assertEqual(caught.exception.details, {"dirty_paths": ["scratch", "ship.toml"], "dirty_count": 2})
         self.assertEqual(docker.calls, [])
         self.assertEqual(git.calls[0][0], ["git", "status", "--porcelain", "--untracked-files=normal"])
 
@@ -278,6 +279,45 @@ class ReleaseCliTests(unittest.TestCase):
         self.assertEqual(output["build"]["repository"], "ghcr.io/example/other")
         self.assertEqual(output["build"]["tag"], "v2")
         self.assertEqual(output["build"]["platform"], "linux/arm64")
+
+    def test_dirty_tree_reports_bounded_sorted_dirty_paths_and_count(self):
+        # Mix leading-space unstaged edit on line 1, rename, and >20 untracked files.
+        lines = [" M app.py", "R  old.py -> renamed.py", ""] + [f"?? .cache/f{i:02d}.tmp" for i in range(25)]
+        status_out = "\n".join(lines) + "\n"
+        result, docker, _git, deploy = self.invoke(["release", "--json"], git=FakeGit(stdout=status_out))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertEqual(docker.calls, [])
+        deploy.assert_not_called()
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["dirty_count"], 27)
+        self.assertEqual(len(payload["dirty_paths"]), 20)
+        self.assertEqual(payload["dirty_paths"], sorted(payload["dirty_paths"]))
+        self.assertIn(".cache/f00.tmp", payload["error"])
+        self.assertIn("+22 more", payload["error"])
+
+        # Human output also surfaces sample paths.
+        human, _, _, _ = self.invoke(["release"], git=FakeGit(stdout=" M app.py\n?? .cloudflare/cache\n"))
+        self.assertEqual(human.exit_code, 2)
+        self.assertIn("app.py", human.output)
+        self.assertIn(".cloudflare/cache", human.output)
+
+    def test_allow_untracked_permits_untracked_only_and_still_refuses_tracked_changes(self):
+        ok_res, docker, _git, deploy = self.invoke(
+            ["release", "--allow-untracked", "--json"], git=FakeGit(stdout="?? .cloudflare/cache/\n"))
+        self.assertEqual(ok_res.exit_code, 0, ok_res.output)
+        self.assertEqual(len(docker.calls), 1)
+        deploy.assert_called_once()
+        self.assertTrue(json.loads(ok_res.stdout)["build"]["allow_untracked"])
+
+        # Modified/staged tracked files are ALWAYS refused even with --allow-untracked.
+        bad_res, docker2, _git2, deploy2 = self.invoke(
+            ["release", "--allow-untracked", "--json"], git=FakeGit(stdout=" M app.py\n?? .cloudflare/cache/\n"))
+        self.assertEqual(bad_res.exit_code, 2, bad_res.output)
+        self.assertEqual(docker2.calls, [])
+        deploy2.assert_not_called()
+        payload = json.loads(bad_res.stdout)
+        self.assertEqual(payload["dirty_paths"], ["app.py"])
+        self.assertEqual(payload["dirty_count"], 1)
 
 
 if __name__ == "__main__":

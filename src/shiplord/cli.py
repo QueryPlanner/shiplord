@@ -545,8 +545,12 @@ def _execute(action: Callable[[], tuple[int, dict]], json_output: bool,
     try:
         code, result = action()
     except (CommandError, ClientError, github.GitHubError) as error:
-        _fail(_recovery_hint(str(error)), error.code, json_output,
-              **({"error_code": error.error_code} if isinstance(error, ClientError) and error.error_code else {}))
+        extra = {}
+        if isinstance(error, ClientError) and error.error_code:
+            extra["error_code"] = error.error_code
+        if isinstance(error, CommandError) and error.details:
+            extra.update(error.details)
+        _fail(_recovery_hint(str(error)), error.code, json_output, **extra)
     except (ManifestError, ServerError) as error:
         _fail(str(error), 2 if isinstance(error, (ManifestError, InvalidTarget)) else 3, json_output)
     if json_output or human_renderer is None:
@@ -891,6 +895,10 @@ def release(image_repository: Optional[str] = typer.Option(None, "--image-reposi
                                                      help="Reuse to retry a deployment safely.",
                                                      rich_help_panel="Advanced options"),
             allow_older: bool = typer.Option(False, "--allow-older", rich_help_panel="Advanced options"),
+            allow_untracked: bool = typer.Option(
+                False, "--allow-untracked",
+                help="Allow untracked files when tracked files are clean.",
+                rich_help_panel="Advanced options"),
             timeout: Optional[int] = typer.Option(None, "--timeout", rich_help_panel="Advanced options"),
             require_public: bool = typer.Option(False, "--require-public",
                                                 help="Fail if the public HTTPS check fails.",
@@ -905,9 +913,9 @@ def release(image_repository: Optional[str] = typer.Option(None, "--image-reposi
         commit = _head_commit("run `shiplord release` inside the application's Git repository")
         return commands.release_application(
             manifest, _helper(manifest), commit=commit, image_repository=image_repository, tag=tag, platform=platform,
-            sequence=commands.commit_sequence(commit, sequence), request_id=request_id, timeout=timeout,
-            allow_older=allow_older, on_progress=_progress(json_output), verify_public=verify_public,
-            require_public=require_public)
+            allow_untracked=allow_untracked, sequence=commands.commit_sequence(commit, sequence),
+            request_id=request_id, timeout=timeout, allow_older=allow_older, on_progress=_progress(json_output),
+            verify_public=verify_public, require_public=require_public)
     _execute(action, json_output, lambda code, result: output.render_operation(
         code, result, f"{manifest['name']} on {manifest['server']}", "release"))
 
