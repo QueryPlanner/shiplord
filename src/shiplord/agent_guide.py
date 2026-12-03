@@ -152,7 +152,7 @@ def _describe_command(name: str, command: Any) -> dict[str, Any]:
     arguments: list[str] = []
     for param in getattr(command, "params", ()):
         if getattr(param, "param_type_name", None) == "argument":
-            arguments.append(param.human_readable_name)
+            arguments.append(param.name)
         elif getattr(param, "opts", None):
             options.append(max(param.opts, key=len))
     summary = (getattr(command, "help", None) or "").strip().splitlines()[0] if getattr(command, "help", None) else ""
