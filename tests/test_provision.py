@@ -1286,6 +1286,65 @@ class AdminTests(ProvisionTestCase):
             with self.assertRaisesRegex(ProvisionError, "could not prepare"):
                 manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="org", username="bot", token="tok")
 
+    def test_environment_generate_creates_secret_server_side_and_supports_if_missing(self):
+        from shiplord.environment import load_environment_file
+
+        self.provision()
+        env_path = self.layout.environments / "orders" / "app.env"
+        # Seed with a comment and another variable to prove byte-identical preservation.
+        env_path.write_text("# keep comment\nOTHER=existing-val\n")
+        env_path.chmod(0o600)
+
+        resp, code = run(envelope("environment", arguments={"operation": "generate", "key": "SESSION_SECRET",
+                                                            "bytes": 32, "encoding": "hex", "if_missing": False}),
+                         self.layout, self.system, {})
+        self.assertEqual((code, resp["status"]), (0, "ok"), resp)
+        self.assertEqual(resp["result"], {"key": "SESSION_SECRET", "changed": True,
+                                          "keys": ["OTHER", "SESSION_SECRET"]})
+        values = load_environment_file(env_path)
+        secret_hex = values["SESSION_SECRET"]
+        self.assertRegex(secret_hex, r"^[0-9a-f]{64}$")
+        self.assertNotIn(secret_hex, json.dumps(resp))
+        self.assertIn("# keep comment\nOTHER=existing-val\n", env_path.read_text())
+
+        # --if-missing leaves existing value untouched.
+        resp_keep, code_keep = run(envelope("environment", arguments={"operation": "generate", "key": "SESSION_SECRET",
+                                                                      "bytes": 32, "encoding": "hex", "if_missing": True}),
+                                   self.layout, self.system, {})
+        self.assertEqual((code_keep, resp_keep["result"]),
+                         (0, {"key": "SESSION_SECRET", "changed": False, "keys": ["OTHER", "SESSION_SECRET"]}))
+        self.assertEqual(load_environment_file(env_path)["SESSION_SECRET"], secret_hex)
+
+        # urlsafe encoding works and updates/creates cleanly.
+        resp_url, code_url = run(envelope("environment", arguments={"operation": "generate", "key": "CSRF_SECRET",
+                                                                    "bytes": 24, "encoding": "urlsafe"}),
+                                 self.layout, self.system, {})
+        self.assertEqual((code_url, resp_url["result"]["changed"]), (0, True))
+        urlsafe_val = load_environment_file(env_path)["CSRF_SECRET"]
+        self.assertRegex(urlsafe_val, r"^[A-Za-z0-9_-]{32}$")
+        self.assertNotIn(urlsafe_val, json.dumps(resp_url))
+
+        # Validation errors (reserved key, out-of-range bytes, bool bytes, bad encoding, non-bool if_missing).
+        for bad_args in (
+            {"operation": "generate", "key": "PORT"},
+            {"operation": "generate", "key": "MY_SECRET", "bytes": 8},
+            {"operation": "generate", "key": "MY_SECRET", "bytes": True},
+            {"operation": "generate", "key": "MY_SECRET", "encoding": "base64"},
+            {"operation": "generate", "key": "MY_SECRET", "if_missing": "yes"},
+        ):
+            with self.subTest(bad_args=bad_args):
+                bad_resp, bad_code = run(envelope("environment", arguments=bad_args), self.layout, self.system, {})
+                self.assertEqual(bad_code, 1)
+                self.assertEqual(bad_resp["error"], "failed")
+
+        # Corrupt app.env is refused with clear guidance.
+        env_path.write_text("NOT A VALID LINE\n")
+        env_path.chmod(0o600)
+        corrupt_resp, corrupt_code = run(envelope("environment", arguments={"operation": "generate", "key": "NEW_KEY"}),
+                                         self.layout, self.system, {})
+        self.assertEqual(corrupt_code, 1)
+        self.assertIn("env clear", corrupt_resp["message"])
+
     def test_provision_and_deprovision_through_the_admin_entry_point(self):
         response, code = run(encode(envelope()), self.layout, self.system, {})
         self.assertEqual((code, response["status"], response["request_id"]), (0, "ok", "req-1"))

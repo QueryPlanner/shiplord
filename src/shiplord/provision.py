@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import registries
-from .environment import (EnvironmentError_, edit_environment, load_environment_file, load_environment_text,
-                          parse_environment, render_environment, validate_key, validate_value)
+from .environment import (DEFAULT_GENERATE_BYTES, EnvironmentError_, edit_environment, load_environment_file,
+                          load_environment_text, parse_environment, render_environment, validate_generate_options,
+                          validate_key, validate_value)
 from .installer import DEPLOY_GROUP, DEPLOY_MARKER
 from .keys import KeyError_, KeyStore, PublicKey, parse_public_key, validate_label
 from .layout import Layout, deployment_user, runtime_user
@@ -410,11 +411,12 @@ def _write_environment_file(path: Path, text: str) -> None:
 
 
 def manage_environment(layout: Layout, application_id: str, operation: str, *, text: str | None = None,
-                       key: str | None = None, value: str | None = None) -> dict:
-    """Set, clear, list, or edit the key names of an application's runtime environment file.
+                       key: str | None = None, value: str | None = None, nbytes: int | None = None,
+                       encoding: str = "hex", if_missing: bool = False) -> dict:
+    """Set, clear, list, generate, or edit the key names of an application's runtime environment file.
 
-    Values are never returned. They take effect the next time a release is started. ``set-key`` and
-    ``unset`` change one line and leave every other line byte-identical; they refuse a file they cannot
+    Values are never returned. They take effect the next time a release is started. ``set-key``, ``unset``,
+    and ``generate`` change one line and leave every other line byte-identical; they refuse a file they cannot
     rewrite safely, because discarding it would also discard variables this command was not asked about.
     A whole-file ``set`` or a ``clear`` still repairs an unreadable file, so it never needs a manual root shell.
     """
@@ -426,8 +428,27 @@ def manage_environment(layout: Layout, application_id: str, operation: str, *, t
                 validate_value(value)
         except EnvironmentError_ as error:
             raise ProvisionError(str(error)) from None
+    elif operation == "generate":
+        try:
+            key, nbytes, encoding, if_missing = validate_generate_options(
+                key, nbytes=DEFAULT_GENERATE_BYTES if nbytes is None else nbytes,
+                encoding=encoding, if_missing=if_missing)
+        except EnvironmentError_ as error:
+            raise ProvisionError(str(error)) from None
     _require_provisioned(layout, app)
     path = layout.environments / app / "app.env"
+    if operation == "generate":
+        try:
+            current = load_environment_text(path)
+            existing = parse_environment(current or "")
+        except EnvironmentError_ as error:
+            raise ProvisionError(f"{error}; use `shiplord env clear` to replace it") from None
+        if if_missing and key in existing:
+            return {"key": key, "changed": False, "keys": sorted(existing)}
+        generated = secrets.token_hex(nbytes) if encoding == "hex" else secrets.token_urlsafe(nbytes)
+        updated = edit_environment(current or "", key, generated)
+        _write_environment_file(path, updated)
+        return {"key": key, "changed": True, "keys": sorted(parse_environment(updated))}
     if operation == "clear":
         try:
             load_environment_file(path)  # only to report that the file it removes could not be read

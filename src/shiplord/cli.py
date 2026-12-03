@@ -1105,6 +1105,26 @@ def env_unset(key: str = typer.Argument(..., metavar="KEY", help="Remove one var
         result, f"{manifest['name']} on {manifest['server']}", "unset"))
 
 
+@env_app.command("generate")
+def env_generate(
+        key: str = typer.Argument(..., metavar="KEY", help="Environment variable name to generate on the server."),
+        nbytes: int = typer.Option(32, "--bytes", help="Random bytes of entropy (16-128)."),
+        encoding: str = typer.Option("hex", "--encoding", help="Encoding: hex (default) or urlsafe."),
+        if_missing: bool = typer.Option(False, "--if-missing",
+                                        help="Leave an existing value untouched when KEY is already defined."),
+        json_output: bool = typer.Option(False, "--json")) -> None:
+    """Generate a high-entropy secret directly on the server. The generated value is never returned."""
+    manifest = _manifest(json_output)
+
+    def action() -> tuple[int, dict]:
+        commands.environment_generate_arguments(key, nbytes=nbytes, encoding=encoding, if_missing=if_missing)
+        with _admin(manifest, json_output) as admin:
+            return commands.generate_environment(manifest, admin, key, nbytes=nbytes, encoding=encoding,
+                                                 if_missing=if_missing)
+    _execute(action, json_output, lambda code, result: output.render_environment(
+        result, f"{manifest['name']} on {manifest['server']}", "generate"))
+
+
 @env_app.command("keys")
 def env_keys(json_output: bool = typer.Option(False, "--json")) -> None:
     """List the names (never the values) of the configured environment variables."""

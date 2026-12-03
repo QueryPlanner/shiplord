@@ -82,7 +82,8 @@ def handle(request: dict, layout: Layout, system: System, lock: HostLock) -> dic
                                      owner=args.get("owner"), username=args.get("username"), token=args.get("token"))
     allowed = {"provision": {"runtime", "api_domain", "hostnames", "image_repository", "public_key", "key_label",
                              "max_memory_mb", "update"},
-               "keys": {"operation", "label", "public_key"}, "environment": {"operation", "text", "key", "value"},
+               "keys": {"operation", "label", "public_key"},
+               "environment": {"operation", "text", "key", "value", "bytes", "encoding", "if_missing"},
                "registry": {"operation", "registry", "username", "token"},
                "deprovision": {"retire"}}[action]
     if set(args) - allowed:
@@ -112,7 +113,8 @@ def handle(request: dict, layout: Layout, system: System, lock: HostLock) -> dic
                                username=args.get("username"), token=args.get("token"))
     if action == "environment":
         return manage_environment(layout, app, args.get("operation"), text=args.get("text"),
-                                  key=args.get("key"), value=args.get("value"))
+                                  key=args.get("key"), value=args.get("value"), nbytes=args.get("bytes"),
+                                  encoding=args.get("encoding", "hex"), if_missing=args.get("if_missing", False))
     retire = None
     if args.get("retire") is True:
         retire = make_retirer(layout, system, lock, SubprocessCaddy())

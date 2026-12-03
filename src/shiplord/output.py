@@ -291,6 +291,8 @@ def render_environment(result: dict, target: str, operation: str, say: Say | Non
         say("Outcome: environment removed" if result.get("changed", True) else "Outcome: no environment to remove")
     elif operation == "unset":
         say("Outcome: variable removed" if result.get("changed", True) else "Outcome: variable not present")
+    elif operation == "generate":
+        say("Outcome: secret generated" if result.get("changed", True) else "Outcome: existing variable kept unchanged")
     else:
         say("Outcome: environment saved" if result.get("changed", True) else "Outcome: environment unchanged")
     say(f"Variables: {len(keys)}" + (f" ({', '.join(keys)})" if keys else ""))
