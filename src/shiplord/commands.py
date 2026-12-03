@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import os
 import re
 import shlex
 import socket
@@ -20,6 +21,7 @@ from .jobs import valid_job_id
 from .keys import KeyError_, parse_public_key
 from .native import elf_architecture
 from .manifest import GENERIC_DOCKER_FEATURE, MAX_READINESS_SECONDS, RUNTIME_KNOBS_FEATURE
+from .privileged_host import APP_METADATA_FEATURE
 from .probes import DEFAULT_READY_STATUS
 from .runtime import (DEFAULT_FOLLOW_SECONDS, MAX_LOG_LINES, RuntimeFailure, validate_follow_timeout,
                       validate_since)
@@ -133,7 +135,31 @@ def deprovision_application(application_id: str, admin: AdminClient, *, retire: 
     return 0, {"ok": True, **result, "note": "Application data is never deleted; remove it by hand when you are sure."}
 
 
-def set_environment(manifest: dict, admin: AdminClient, operation: str, text: str | None = None) -> tuple[int, dict]:
+def _resolve_admin(admin: AdminClient | Callable[[], AdminClient]) -> AdminClient:
+    return admin() if callable(admin) else admin
+
+
+def _read_app_metadata(helper: HelperClient | Callable[[], HelperClient] | None, action: str,
+                       fallback: Callable[[], dict]) -> dict:
+    """Query non-secret application metadata through ``shiplord-host`` when supported, else fall back to admin."""
+    if helper is not None:
+        try:
+            client = helper() if callable(helper) else helper
+            capabilities = client.call("capabilities", timeout=30)
+            supported = set(capabilities.get("actions") or [])
+            if APP_METADATA_FEATURE in supported and action in supported:
+                return client.call(action, timeout=30)["result"]
+        except ServerError:
+            if os.environ.get("SHIPLORD_SSH_TARGET"):
+                raise
+        except ClientError as error:
+            if error.code != 3 or os.environ.get("SHIPLORD_SSH_TARGET"):
+                raise
+    return fallback()
+
+
+def set_environment(manifest: dict, admin: AdminClient | Callable[[], AdminClient], operation: str,
+                    text: str | None = None, *, helper: HelperClient | None = None) -> tuple[int, dict]:
     arguments = {"operation": operation}
     if operation == "set":
         try:  # validated here too, so mistakes are caught before any SSH connection is made
@@ -143,7 +169,11 @@ def set_environment(manifest: dict, admin: AdminClient, operation: str, text: st
         if not values:
             raise CommandError("the file defines no variables; use `shiplord env clear` to remove the environment")
         arguments["text"] = text
-    result = admin.call("environment", manifest["name"], arguments)
+    if operation == "keys":
+        result = _read_app_metadata(
+            helper, "env_keys", lambda: _resolve_admin(admin).call("environment", manifest["name"], arguments))
+    else:
+        result = _resolve_admin(admin).call("environment", manifest["name"], arguments)
     note = ("Takes effect when the application next starts; run `shiplord restart` to apply it to the running release."
             if operation in ("set", "clear") else None)
     return 0, {"ok": True, **result, **({"note": note} if note else {})}
@@ -170,7 +200,8 @@ def edit_environment(manifest: dict, admin: AdminClient, operation: str, *, assi
     return 0, {"ok": True, **result, "note": "Takes effect the next time a release starts."}
 
 
-def diff_environment(manifest: dict, admin: AdminClient, text: str) -> tuple[int, dict]:
+def diff_environment(manifest: dict, admin: AdminClient | Callable[[], AdminClient], text: str, *,
+                     helper: HelperClient | None = None) -> tuple[int, dict]:
     """Preview the key-name changes ``env set`` would make; only the read-only key list is requested."""
     try:  # validated here too, so a bad file is caught before any SSH connection is made
         values = parse_environment(text)
@@ -178,7 +209,7 @@ def diff_environment(manifest: dict, admin: AdminClient, text: str) -> tuple[int
         raise CommandError(str(error)) from None
     if not values:
         raise CommandError("the file defines no variables; use `shiplord env clear` to remove the environment")
-    _code, listing = set_environment(manifest, admin, "keys")
+    _code, listing = set_environment(manifest, admin, "keys", helper=helper)
     current, proposed = set(listing.get("keys") or []), set(values)
     return 0, {"ok": True, "operation": "diff", "added": sorted(proposed - current),
                "removed": sorted(current - proposed),
@@ -221,14 +252,27 @@ def registry_login(manifest: dict, admin: AdminClient, *, registry: str, usernam
     return 0, {"ok": True, **result, "note": "Used for pulling this application's private images. Use a read-only token."}
 
 
-def registry_other(manifest: dict, admin: AdminClient, operation: str, registry: str = "ghcr.io") -> tuple[int, dict]:
+def registry_other(manifest: dict, admin: AdminClient | Callable[[], AdminClient], operation: str,
+                   registry: str = "ghcr.io", *, helper: HelperClient | None = None) -> tuple[int, dict]:
     arguments = {"operation": operation}
     if operation == "logout":
         try:
             arguments["registry"] = registries.validate_host(registry)
         except registries.RegistryPolicyError as error:
             raise CommandError(str(error)) from None
-    return 0, {"ok": True, **admin.call("registry", manifest["name"], arguments)}
+    if operation == "list":
+        result = _read_app_metadata(
+            helper, "registry_status", lambda: _resolve_admin(admin).call("registry", manifest["name"], arguments))
+        return 0, {"ok": True, **result}
+    return 0, {"ok": True, **_resolve_admin(admin).call("registry", manifest["name"], arguments)}
+
+
+def list_keys(manifest: dict, admin: AdminClient | Callable[[], AdminClient], *,
+              helper: HelperClient | None = None) -> tuple[int, dict]:
+    """List the labels and fingerprints of deploy keys, using ``shiplord-host`` when supported."""
+    result = _read_app_metadata(
+        helper, "keys_list", lambda: _resolve_admin(admin).call("keys", manifest["name"], {"operation": "list"}))
+    return 0, {"ok": True, **result}
 
 
 def _deploy_arguments(manifest: dict, artifact: str | dict, sequence: int, allow_older: bool) -> dict:
