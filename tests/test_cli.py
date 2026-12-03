@@ -1476,6 +1476,63 @@ class CLIInventoryTests(ServerConfigMixin):
                 cli._render_uninstall({"removed": {"admin_sudoers": True}})
             self.assertIn("the admin sudoers policy", out.getvalue())
 
+    def test_readonly_metadata_cli_commands_pass_helper_and_avoid_admin_sudo(self):
+        from shiplord.privileged_host import APP_METADATA_FEATURE
+
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+            env_file = root / "next.env"
+            env_file.write_text("API_KEY=1\nNEW_KEY=2\n")
+
+            def fake_helper_runner(command: list[str], payload: bytes, timeout: float):
+                req = read_frame(io.BytesIO(payload))
+                action = req["action"]
+                if action == "capabilities":
+                    return _frame({"status": "ok", "request_id": req["request_id"], "version": 1,
+                                   "helper_version": "0.3.0",
+                                   "actions": ["capabilities", "env_keys", "registry_status", "keys_list",
+                                               APP_METADATA_FEATURE]}), b"", 0
+                if action == "env_keys":
+                    return _frame({"status": "ok", "request_id": req["request_id"], "result": {"keys": ["API_KEY"]}}), b"", 0
+                if action == "registry_status":
+                    return _frame({"status": "ok", "request_id": req["request_id"],
+                                   "result": {"registries": [{"registry": "ghcr.io", "username": "bot"}]}}), b"", 0
+                return _frame({"status": "ok", "request_id": req["request_id"],
+                               "result": {"keys": [{"label": "laptop", "fingerprint": "SHA256:abc"}]}}), b"", 0
+
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch("shiplord.cli._helper",
+                           return_value=HelperClient("orders", "admin@prod.example.com", runner=fake_helper_runner)), \
+                     patch("shiplord.cli._admin", side_effect=AssertionError("AdminClient must not be used")):
+                    res_keys = CliRunner().invoke(cli.app, ["env", "keys", "--json"], env=self.env(config))
+                    res_diff = CliRunner().invoke(cli.app, ["env", "diff", "--from-file", str(env_file), "--json"],
+                                                  env=self.env(config))
+                    res_reg = CliRunner().invoke(cli.app, ["registry", "status", "--json"], env=self.env(config))
+                    res_klist = CliRunner().invoke(cli.app, ["keys", "list", "--json"], env=self.env(config))
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(res_keys.exit_code, 0, res_keys.output)
+            self.assertEqual(json.loads(res_keys.stdout)["keys"], ["API_KEY"])
+            self.assertEqual(res_diff.exit_code, 0, res_diff.output)
+            self.assertEqual(json.loads(res_diff.stdout)["added"], ["NEW_KEY"])
+            self.assertEqual(res_reg.exit_code, 0, res_reg.output)
+            self.assertEqual(json.loads(res_reg.stdout)["registries"], [{"registry": "ghcr.io", "username": "bot"}])
+            self.assertEqual(res_klist.exit_code, 0, res_klist.output)
+            self.assertEqual(json.loads(res_klist.stdout)["keys"][0]["label"], "laptop")
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}

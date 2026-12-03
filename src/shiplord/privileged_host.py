@@ -31,10 +31,12 @@ if TYPE_CHECKING:  # the deployment machinery is imported lazily: a capabilities
 MAX_NATIVE_BYTES = 1024 * 1024 * 1024
 UPLOAD_MINIMUM_RATE = 131072  # bytes per second the upload must sustain to finish in time
 UPLOAD_DEADLINE_CAP_SECONDS = 3600
+APP_METADATA_FEATURE = "app_metadata_v1"
 ACTIONS = ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup",
-           "restore"]
+           "restore", "env_keys", "registry_status", "keys_list"]
 # Optional features are advertised in the same list: an older client rejects unknown response fields, but accepts any extra name.
-FEATURES = [STORAGE_FEATURE, SHUTDOWN_FEATURE, GENERIC_DOCKER_FEATURE, FORCE_STOP_FEATURE, RUNTIME_KNOBS_FEATURE]
+FEATURES = [STORAGE_FEATURE, SHUTDOWN_FEATURE, GENERIC_DOCKER_FEATURE, FORCE_STOP_FEATURE, RUNTIME_KNOBS_FEATURE,
+            APP_METADATA_FEATURE]
 
 
 class _UploadRejected(Exception):
@@ -153,6 +155,11 @@ def _prepare(request: dict, destination: BinaryIO | None = None):
     def ok(result: dict) -> tuple[dict, int]:
         return {"status": "ok", "request_id": request_id, "result": result}, 0
 
+    if action in ("env_keys", "registry_status", "keys_list"):
+        _arguments(request, set())
+        if request["commit"] is not None:
+            raise ProtocolError("invalid request")
+        return (lambda session, source: ok(_metadata_action(session, action))), False
     if action == "status":
         job_id = _arguments(request, {"job_id"}).get("job_id")
         if job_id is not None and not valid_job_id(job_id):
@@ -222,6 +229,21 @@ def _prepare(request: dict, destination: BinaryIO | None = None):
     if request["commit"] is not None:
         raise ProtocolError("invalid request")
     return (lambda session, source: _submit(session, request, action, {})), False
+
+
+def _metadata_action(session: "AppSession", action: str) -> dict:
+    """Return read-only, non-secret metadata for the authorized application."""
+    from .provision import ProvisionError, manage_environment, manage_key, manage_registry
+
+    layout, app = session.services.layout, session.application_id
+    try:
+        if action == "env_keys":
+            return manage_environment(layout, app, "keys")
+        if action == "registry_status":
+            return manage_registry(layout, app, "list")
+        return manage_key(layout, app, "list")
+    except ProvisionError as error:
+        raise StateError(str(error)) from None
 
 
 def _runtime(session: "AppSession"):

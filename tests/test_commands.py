@@ -842,5 +842,90 @@ class PublicCheckTests(unittest.TestCase):
         self.assertEqual(unresolved["error"], "dns_unresolved")
 
 
+class AppMetadataFallbackTests(unittest.TestCase):
+    MANIFEST = {
+        "schema_version": 1, "name": "orders", "server": "production", "template": "google-adk", "runtime": "docker",
+        "http": {"api_domain": "orders.example.com", "frontend_origins": [], "container_port": 8080,
+                 "readiness_path": "/ready"},
+        "resources": {"memory_mb": 512},
+        "deploy": {"readiness_timeout_seconds": 90, "retain_successful_releases": 2},
+    }
+
+    def test_metadata_commands_use_helper_when_supported_without_invoking_admin(self):
+        from shiplord.privileged_host import APP_METADATA_FEATURE
+
+        helper_ssh = FakeSsh(
+            (frame({"status": "ok", "request_id": None, "version": 1, "helper_version": "0.3.0",
+                    "actions": ["capabilities", "env_keys", APP_METADATA_FEATURE]}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "result": {"keys": ["API_KEY"]}}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "version": 1, "helper_version": "0.3.0",
+                    "actions": ["capabilities", "env_keys", APP_METADATA_FEATURE]}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "result": {"keys": ["API_KEY"]}}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "version": 1, "helper_version": "0.3.0",
+                    "actions": ["capabilities", "registry_status", APP_METADATA_FEATURE]}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "result": {"registries": [{"registry": "ghcr.io", "username": "bot"}]}}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "version": 1, "helper_version": "0.3.0",
+                    "actions": ["capabilities", "keys_list", APP_METADATA_FEATURE]}), b"", 0),
+            (frame({"status": "ok", "request_id": None, "result": {"keys": [{"label": "laptop", "fingerprint": "SHA256:abc"}]}}), b"", 0),
+        )
+        helper = HelperClient("orders", "admin@host", runner=helper_ssh)
+        no_admin = lambda: (_ for _ in ()).throw(AssertionError("AdminClient must not be called"))
+
+        self.assertEqual(commands.set_environment(self.MANIFEST, no_admin, "keys", helper=helper)[1]["keys"], ["API_KEY"])
+        diff = commands.diff_environment(self.MANIFEST, no_admin, "API_KEY=1\nNEW_KEY=2\n", helper=helper)[1]
+        self.assertEqual((diff["added"], diff["removed"]), (["NEW_KEY"], []))
+        self.assertEqual(commands.registry_other(self.MANIFEST, no_admin, "list", helper=helper)[1]["registries"],
+                         [{"registry": "ghcr.io", "username": "bot"}])
+        self.assertEqual(commands.list_keys(self.MANIFEST, no_admin, helper=helper)[1]["keys"],
+                         [{"label": "laptop", "fingerprint": "SHA256:abc"}])
+
+    def test_metadata_commands_fall_back_to_admin_for_old_helper_or_ssh_access_error(self):
+        # Older helper without app_metadata_v1 falls back to AdminClient.
+        old_helper = HelperClient("orders", "admin@host", runner=FakeSsh(
+            (frame({"status": "ok", "request_id": None, "version": 1, "helper_version": "0.2.0",
+                    "actions": ["capabilities", "status"]}), b"", 0),
+        ))
+        admin = AdminClient("admin@host", runner=FakeSsh((ok({"keys": ["OLD_KEY"]}), b"", 0)))
+        self.assertEqual(commands.set_environment(self.MANIFEST, admin, "keys", helper=old_helper)[1]["keys"], ["OLD_KEY"])
+
+        # Access denied (exit 3) falls back to AdminClient when SHIPLORD_SSH_TARGET is unset.
+        denied_helper = HelperClient("orders", "admin@host", runner=FakeSsh(
+            (frame({"status": "error", "error": "access_denied"}), b"", 3),
+        ))
+        admin2 = AdminClient("admin@host", runner=FakeSsh((ok({"keys": [{"label": "ci", "fingerprint": "SHA256:x"}]}), b"", 0)))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SHIPLORD_SSH_TARGET", None)
+            self.assertEqual(commands.list_keys(self.MANIFEST, admin2, helper=denied_helper)[1]["keys"][0]["label"], "ci")
+
+        # When SHIPLORD_SSH_TARGET is set (CI mode), exit 3 does not fall back to AdminClient.
+        denied_ci = HelperClient("orders", "ship-orders@host", explicit_target=True, runner=FakeSsh(
+            (frame({"status": "error", "error": "access_denied"}), b"", 3),
+        ))
+        with patch.dict(os.environ, {"SHIPLORD_SSH_TARGET": "ship-orders@host"}):
+            with self.assertRaises(ClientError) as caught:
+                commands.list_keys(self.MANIFEST, lambda: (_ for _ in ()).throw(AssertionError("no admin")),
+                                   helper=denied_ci)
+        self.assertEqual(caught.exception.code, 3)
+
+        # Incompatible protocol (exit 4) propagates rather than falling back.
+        incompat = HelperClient("orders", "admin@host", runner=FakeSsh(
+            (frame({"status": "incompatible", "request_id": None, "supported_versions": [9]}), b"", 4),
+        ))
+        with self.assertRaises(ClientError) as caught4:
+            commands.registry_other(self.MANIFEST, admin2, "list", helper=incompat)
+        self.assertEqual(caught4.exception.code, 4)
+
+        # Mutating logout always goes to admin, never helper.
+        admin3 = AdminClient("admin@host", runner=FakeSsh((ok({"registries": []}), b"", 0)))
+        self.assertEqual(commands.registry_other(
+            self.MANIFEST, admin3, "logout", "ghcr.io",
+            helper=lambda: (_ for _ in ()).throw(AssertionError("helper must not be used for logout")))[1]["registries"], [])
+        from shiplord.servers import ServerError
+        with patch.dict(os.environ, {"SHIPLORD_SSH_TARGET": "ship-orders@host"}):
+            with self.assertRaises(ServerError):
+                commands.list_keys(self.MANIFEST, admin2,
+                                   helper=lambda: (_ for _ in ()).throw(ServerError("bad target")))
+
+
 if __name__ == "__main__":
     unittest.main()
