@@ -101,8 +101,8 @@ class RemovalTests(UninstallTestCase):
         self.run_uninstall()
         again = self.run_uninstall()
         self.assertEqual(again["removed"], {"caddy": {"import": False, "placeholder": False}, "sshd": False,
-                                            "boot_recovery": False, "wrappers": [], "versions": 0,
-                                            "directories": []})
+                                            "admin_sudoers": False, "boot_recovery": False, "wrappers": [],
+                                            "versions": 0, "directories": []})
         self.assertEqual(again["status"], "uninstalled")
 
     def test_a_host_that_was_never_bootstrapped_reports_nothing_removed(self):
@@ -304,6 +304,24 @@ class FailureTests(UninstallTestCase):
                 self.run_uninstall()
         self.assertTrue(self.layout.host.exists())
         self.assertTrue(self.layout.sshd_dropin.exists())
+
+
+    def test_uninstall_removes_managed_admin_sudoers_and_keeps_unmanaged_one(self):
+        from shiplord.installer import admin_sudoers_text
+
+        self.layout.sudoers_dir.mkdir(parents=True, exist_ok=True)
+        self.layout.admin_sudoers.write_bytes(admin_sudoers_text(self.layout, "ops"))
+        self.layout.admin_sudoers.chmod(0o440)
+        result = self.run_uninstall()
+        self.assertTrue(result["removed"]["admin_sudoers"])
+        self.assertFalse(self.layout.admin_sudoers.exists())
+
+        self.layout.admin_sudoers.write_text("# custom rule\nops ALL=(ALL) NOPASSWD: ALL\n")
+        self.layout.admin_sudoers.chmod(0o440)
+        result2 = self.run_uninstall()
+        self.assertFalse(result2["removed"]["admin_sudoers"])
+        self.assertTrue(self.layout.admin_sudoers.exists())
+        self.assertIn("an admin sudoers file that Shiplord did not write", result2["retained"])
 
 
 class AdminActionTests(UninstallTestCase):

@@ -82,8 +82,15 @@ class FakeSystem:
             return CommandResult(2, "") if members is None else CommandResult(
                 0, f"{argv[2]}:x:990:{','.join(sorted(members))}\n")
         if tool == "getent" and argv[1] == "passwd":
-            listing = "".join(f"{name}:x:1000:1000:{comment}:/:/bin/sh\n"
-                              for name, comment in sorted(self.accounts.items()))
+            if len(argv) == 3:
+                user = argv[2]
+                if user not in self.accounts:
+                    return CommandResult(2, "")
+                entry = self.accounts[user]
+                uid, comment = entry if isinstance(entry, tuple) else (1000, entry)
+                return CommandResult(0, f"{user}:x:{uid}:{uid}:{comment}:/home/{user}:/bin/bash\n")
+            listing = "".join(f"{name}:x:1000:1000:{entry[1] if isinstance(entry, tuple) else entry}:/:/bin/sh\n"
+                              for name, entry in sorted(self.accounts.items()))
             return CommandResult(0, TRUNCATION_MARKER + listing if self.truncate_passwd else listing)
         if tool == "groupadd":
             if tool in self.results:
@@ -713,6 +720,120 @@ class DeploymentGroupTests(InstallerTestCase):
         with self.assertRaisesRegex(BootstrapError, "too large"):
             self.run_bootstrap()
         self.assertFalse(self.layout.sshd_dropin.exists())
+
+
+class AdminSudoersTests(InstallerTestCase):
+    def test_default_bootstrap_does_not_install_admin_sudoers(self):
+        result = self.run_bootstrap()
+        self.assertNotIn("admin_sudoers", result["changed"])
+        self.assertFalse(self.layout.admin_sudoers.exists())
+
+    def test_allow_agent_admin_installs_validated_0440_rule_and_is_idempotent(self):
+        self.system.accounts["ops"] = (1001, "Operations")
+        first = bootstrap(self.layout, SOURCE, self.system, self.caddy,
+                          allow_agent_admin=True, environ={"SUDO_USER": "ops", "SUDO_UID": "1001"})
+        self.assertTrue(first["changed"]["admin_sudoers"])
+        self.assertTrue(self.layout.admin_sudoers.is_file())
+        self.assertEqual(stat.S_IMODE(self.layout.admin_sudoers.stat().st_mode), 0o440)
+        text = self.layout.admin_sudoers.read_text()
+        self.assertIn(f'ops ALL=(root) NOPASSWD: NOSETENV: {self.layout.admin} ""\n', text)
+        self.assertTrue(any(call[0].endswith("visudo") and call[1] == "-cf" for call in self.system.calls))
+
+        second = bootstrap(self.layout, SOURCE, self.system, self.caddy,
+                           allow_agent_admin=True, admin_user="ops")
+        self.assertFalse(second["changed"]["admin_sudoers"])
+
+    def test_allow_agent_admin_refuses_invalid_or_deployment_accounts_and_errors(self):
+        from shiplord.installer import parse_managed_admin_sudoers
+        from shiplord.system import CommandError
+
+        self.assertIsNone(parse_managed_admin_sudoers(b"\xff", self.layout))
+        self.assertIsNone(parse_managed_admin_sudoers(b"ops ALL=(root) NOPASSWD: ALL\n", self.layout))
+        self.assertIsNone(parse_managed_admin_sudoers(
+            f'# Managed by Shiplord. Scoped passwordless sudo for shiplord-admin.\nroot ALL=(root) NOPASSWD: NOSETENV: {self.layout.admin} ""\n'.encode(),
+            self.layout))
+
+        with self.assertRaisesRegex(BootstrapError, "non-root administrator"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, environ={})
+        with self.assertRaisesRegex(BootstrapError, "invalid administrator"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="root")
+        with self.assertRaisesRegex(BootstrapError, "invalid administrator"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops ALL")
+        with self.assertRaisesRegex(BootstrapError, "not found"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ghost")
+
+        self.system.accounts["ops"] = (1001, "Operations")
+        with self.assertRaisesRegex(BootstrapError, "invalid administrator"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True,
+                      environ={"SUDO_USER": "ops", "SUDO_UID": "9999"})
+
+        self.system.accounts["ship-orders"] = (1002, "shiplord-deploy-orders")
+        with self.assertRaisesRegex(BootstrapError, "deployment accounts"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ship-orders")
+
+        self.system.accounts["ops2"] = (1003, "Ops")
+        self.system.groups[DEPLOY_GROUP] = {"ops2"}
+        with self.assertRaisesRegex(BootstrapError, "deployment accounts"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops2")
+
+        self.layout.sudoers_dir.mkdir(parents=True, exist_ok=True)
+        self.layout.admin_sudoers.symlink_to(self.prefix / "elsewhere")
+        with self.assertRaisesRegex(BootstrapError, "symbolic link"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops")
+        self.layout.admin_sudoers.unlink()
+
+        self.system.results["visudo"] = CommandResult(1, "syntax error")
+        with self.assertRaisesRegex(BootstrapError, "rejected"):
+            bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops")
+        self.system.results.pop("visudo")
+
+        orig_run = self.system.run
+
+        def fail_visudo(argv, **kwargs):
+            if argv[0].endswith("visudo"):
+                raise CommandError("visudo missing", "start")
+            return orig_run(argv, **kwargs)
+
+        with patch.object(self.system, "run", side_effect=fail_visudo):
+            with self.assertRaisesRegex(BootstrapError, "could not run visudo"):
+                bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops")
+
+        with patch("shiplord.installer.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(BootstrapError, "could not install the admin sudo policy"):
+                bootstrap(self.layout, SOURCE, self.system, self.caddy, allow_agent_admin=True, admin_user="ops")
+
+    def test_main_reads_optional_allow_agent_admin_frame_and_rejects_bad_frames(self):
+        import io
+        from shiplord.framing import read_frame, write_frame
+        from shiplord.installer import main as installer_main
+
+        def run_main(raw: bytes, *, bootstrap_result=None):
+            stdin = type("S", (), {"buffer": io.BytesIO(raw)})()
+            stdout = type("S", (), {"buffer": io.BytesIO()})()
+            calls = []
+
+            def fake_bootstrap(*args, **kwargs):
+                calls.append(kwargs)
+                return bootstrap_result or {"version": "0.3.0-abc", "changed": {}}
+
+            with patch("sys.stdin", stdin), patch("sys.stdout", stdout), \
+                 patch("shiplord.installer.bootstrap", side_effect=fake_bootstrap):
+                with self.assertRaises(SystemExit) as exited:
+                    installer_main()
+            return exited.exception.code, read_frame(io.BytesIO(stdout.buffer.getvalue())), calls
+
+        buf = io.BytesIO()
+        write_frame(buf, {"allow_agent_admin": True})
+        code, resp, calls = run_main(buf.getvalue())
+        self.assertEqual((code, resp["status"], calls[0]["allow_agent_admin"]), (0, "ok", True))
+
+        code_trail, resp_trail, calls_trail = run_main(buf.getvalue() + b"x")
+        self.assertEqual((code_trail, resp_trail["status"], calls_trail), (2, "error", []))
+
+        bad_buf = io.BytesIO()
+        write_frame(bad_buf, {"allow_agent_admin": "yes"})
+        code_bad, resp_bad, calls_bad = run_main(bad_buf.getvalue())
+        self.assertEqual((code_bad, resp_bad["status"], calls_bad), (2, "error", []))
 
 
 class ServerPythonTests(unittest.TestCase):

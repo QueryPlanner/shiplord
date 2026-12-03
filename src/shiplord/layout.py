@@ -93,3 +93,5 @@ class Layout:
     def sshd_dropin(self) -> Path: return self.path(SSHD_DROPIN)
     @property
     def sudoers_dir(self) -> Path: return self.path(SUDOERS_DIR)
+    @property
+    def admin_sudoers(self) -> Path: return self.sudoers_dir / "shiplord-admin"

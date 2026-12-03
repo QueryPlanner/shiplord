@@ -88,6 +88,9 @@ class HostSystem(AccountSystem):
             if tool in self.failing:
                 return CommandResult(1, "")
             return CommandResult(0, "27.3.1" if argv[1] == "info" else self.docker_inspect)
+        if tool == "visudo":
+            self.calls.append(list(argv))
+            return CommandResult(1 if tool in self.failing else 0, "")
         return super().run(argv, input=input, timeout=timeout)
 
 
@@ -310,6 +313,32 @@ class ServerDoctorTests(DoctorTestCase):
         self.system.failing = {"docker"}
         report = self.report()
         self.assertEqual((report["checks"]["docker"]["ok"], report["ok"]), (False, False))
+
+    def test_admin_sudoers_check_reports_absent_valid_and_broken_states(self):
+        from shiplord.installer import admin_sudoers_text
+
+        absent = self.report()["checks"]["admin_sudoers"]
+        self.assertEqual(absent, {"ok": True, "installed": False})
+
+        self.layout.sudoers_dir.mkdir(parents=True, exist_ok=True)
+        self.layout.admin_sudoers.write_bytes(admin_sudoers_text(self.layout, "ops"))
+        self.layout.admin_sudoers.chmod(0o440)
+        valid = self.report()["checks"]["admin_sudoers"]
+        self.assertEqual(valid, {"ok": True, "installed": True, "valid": True, "user": "ops"})
+
+        self.layout.admin_sudoers.chmod(0o644)
+        bad_mode = self.report()["checks"]["admin_sudoers"]
+        self.assertEqual((bad_mode["ok"], bad_mode["installed"], bad_mode["valid"]), (False, True, False))
+        self.assertIn("--allow-agent-admin", bad_mode["next_step"])
+
+        self.layout.admin_sudoers.chmod(0o440)
+        with patch.object(Path, "read_bytes", side_effect=OSError("perm")):
+            errored = self.report()["checks"]["admin_sudoers"]
+        self.assertEqual((errored["ok"], errored["installed"], errored["valid"]), (False, True, False))
+
+        self.system.failing = {"visudo"}
+        bad_visudo = self.report()["checks"]["admin_sudoers"]
+        self.assertEqual((bad_visudo["ok"], bad_visudo["valid"]), (False, False))
 
     def test_low_disk_is_reported_with_the_measured_free_space(self):
         with patch("shiplord.serverdoctor.shutil.disk_usage", return_value=type("U", (), {"free": 50 * 2**20})()):
