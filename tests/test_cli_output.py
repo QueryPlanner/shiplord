@@ -458,6 +458,15 @@ class CommandOutputTests(unittest.TestCase):
                                                   "note": "Key names only."})))),
                 {"ok": True, "added": ["TOKEN"], "removed": [], "note": "Key names only."},
                 ("Added: TOKEN", "Removed: none", "Key names only.")),
+            Case("env generate", lambda as_json: self.invoke(
+                ["env", "generate", "SECRET_KEY"], as_json,
+                patches=self.admin_patches(
+                    "shiplord.cli.commands.generate_environment",
+                    (0, {"ok": True, "key": "SECRET_KEY", "changed": True, "keys": ["SECRET_KEY"],
+                         "note": "Takes effect the next time a release starts."}))),
+                {"ok": True, "key": "SECRET_KEY", "changed": True, "keys": ["SECRET_KEY"],
+                 "note": "Takes effect the next time a release starts."},
+                ("Outcome: secret generated", "Takes effect")),
             Case("keys add", lambda as_json: self.invoke(
                 ["keys", "add", "--label", "ci", "--public-key-stdin"], as_json,
                 patches=[("shiplord.cli._manifest", {"return_value": manifest}),

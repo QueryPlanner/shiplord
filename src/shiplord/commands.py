@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Callable
 
 from . import build, registries
-from .environment import EnvironmentError_, parse_assignment, parse_environment, validate_key
+from .environment import (DEFAULT_GENERATE_BYTES, EnvironmentError_, parse_assignment, parse_environment,
+                          validate_generate_options, validate_key)
 from .client import AdminClient, ClientError, HelperClient, new_request_id, submit_and_wait
 from .jobs import valid_job_id
 from .keys import KeyError_, parse_public_key
@@ -198,6 +199,27 @@ def edit_environment(manifest: dict, admin: AdminClient, operation: str, *, assi
     arguments = environment_edit_arguments(operation, assignment=assignment, key=key)
     result = admin.call("environment", manifest["name"], arguments)
     return 0, {"ok": True, **result, "note": "Takes effect the next time a release starts."}
+
+
+def environment_generate_arguments(key: str, *, nbytes: int = DEFAULT_GENERATE_BYTES,
+                                   encoding: str = "hex", if_missing: bool = False) -> dict:
+    """Validate options for server-side secret generation locally before opening SSH."""
+    try:
+        name, size, enc, keep = validate_generate_options(key, nbytes=nbytes, encoding=encoding,
+                                                          if_missing=if_missing)
+    except EnvironmentError_ as error:
+        raise CommandError(str(error), 2) from None
+    return {"operation": "generate", "key": name, "bytes": size, "encoding": enc, "if_missing": keep}
+
+
+def generate_environment(manifest: dict, admin: AdminClient, key: str, *, nbytes: int = DEFAULT_GENERATE_BYTES,
+                         encoding: str = "hex", if_missing: bool = False) -> tuple[int, dict]:
+    """Generate a high-entropy secret directly on the server; its value is never returned."""
+    arguments = environment_generate_arguments(key, nbytes=nbytes, encoding=encoding, if_missing=if_missing)
+    result = admin.call("environment", manifest["name"], arguments)
+    note = ("Takes effect the next time a release starts." if result.get("changed", True)
+            else "Existing value kept unchanged.")
+    return 0, {"ok": True, **result, "note": note}
 
 
 def diff_environment(manifest: dict, admin: AdminClient | Callable[[], AdminClient], text: str, *,
