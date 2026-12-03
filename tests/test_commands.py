@@ -673,6 +673,66 @@ class DoctorTests(ClientTestCase):
         self.client.runner = lambda c, p, t: (frame({"status": "error", "error": "access_denied"}), b"", 3)
         code, result = self.doctor()
         self.assertEqual((code, result["checks"]["server_access"]["ok"]), (3, False))
+        self.assertFalse(result["provisioned"])
+
+    def test_app_doctor_reports_provisioned_upgrade_and_metadata_fields(self):
+        import base64
+        import json
+        from shiplord.privileged_host import APP_METADATA_FEATURE
+
+        # Provisioned app with metadata feature reports env_key_count and registry_configured (owner or app).
+        env_dir = self.layout.environments / "orders"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        (env_dir / "app.env").write_text("SECRET_A=1\nSECRET_B=2\n")
+        (env_dir / "app.env").chmod(0o600)
+        owner_dir = self.layout.owner_registry_logins / "ghcr.io" / "example"
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        auth = base64.b64encode(b"bot:secret-token").decode()
+        (owner_dir / "config.json").write_text(json.dumps({"auths": {"ghcr.io": {"auth": auth}}}))
+        code, result = self.doctor()
+        self.assertEqual((code, result["ok"], result["provisioned"]), (0, True, True))
+        self.assertFalse(result["helper_upgrade_recommended"])
+        self.assertEqual(result["env_key_count"], 2)
+        self.assertTrue(result["registry_configured"])
+        self.assertNotIn("secret-token", json.dumps(result))
+
+        # Older helper without APP_METADATA_FEATURE omits metadata fields and flags upgrade when version lags.
+        fake_client = type("OldClient", (), {
+            "call": lambda _self, action, **kw: (
+                {"helper_version": "0.1.0", "actions": ["capabilities", "deploy", "status"]}
+                if action == "capabilities"
+                else {"result": {"application": {"current": None, "unfinished_transaction": None, "running": False}}}
+            )
+        })()
+        code_old, old_res = commands.application_doctor(
+            manifest(), fake_client, which=lambda name: "/usr/bin/" + name,
+            resolve=lambda d: [(0, 0, 0, "", ("192.0.2.1", 443))])
+        self.assertEqual((code_old, old_res["provisioned"], old_res["helper_upgrade_recommended"]), (0, True, True))
+        self.assertNotIn("env_key_count", old_res)
+        self.assertNotIn("registry_configured", old_res)
+
+        # Metadata read failure degrades gracefully without failing doctor.
+        def failing_meta(_self, action, **kw):
+            if action == "capabilities":
+                return {"helper_version": "0.3.0", "actions": ["capabilities", "deploy", "status", APP_METADATA_FEATURE]}
+            if action == "status":
+                return {"result": {"application": {"current": None, "unfinished_transaction": None, "running": False}}}
+            raise ClientError("metadata unavailable", 1)
+
+        degraded_client = type("DegradedClient", (), {"call": failing_meta})()
+        code_deg, deg_res = commands.application_doctor(
+            manifest(), degraded_client, which=lambda name: "/usr/bin/" + name,
+            resolve=lambda d: [(0, 0, 0, "", ("192.0.2.1", 443))])
+        self.assertEqual((code_deg, deg_res["ok"], deg_res["provisioned"]), (0, True, True))
+        self.assertNotIn("env_key_count", deg_res)
+        self.assertNotIn("registry_configured", deg_res)
+
+        # helper_upgrade_recommended handles SemVer comparisons and non-SemVer strings.
+        self.assertTrue(commands.helper_upgrade_recommended("0.2.0", "0.3.0"))
+        self.assertFalse(commands.helper_upgrade_recommended("0.3.0", "0.3.0"))
+        self.assertFalse(commands.helper_upgrade_recommended("0.4.0", "0.3.0"))
+        self.assertFalse(commands.helper_upgrade_recommended("dev", "0.3.0"))
+        self.assertFalse(commands.helper_upgrade_recommended("0.2.0", "dev"))
 
     def test_an_unfinished_transaction_is_flagged_with_the_recovery_hint(self):
         self.state_begin()

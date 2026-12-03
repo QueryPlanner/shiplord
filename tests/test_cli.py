@@ -829,7 +829,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(set(output), {"ok", "scope", "checks", "client"})
         self.assertEqual(set(output), set(json.loads(local.stdout)))
         self.assertIn("server readiness was not checked", output["scope"])
-        self.assertEqual(set(output["checks"]), {"ssh", "git", "gh"})
+        self.assertEqual(set(output["checks"]), {"ssh", "git", "gh", "docker", "docker_buildx", "docker_registries"})
 
     def test_doctor_outside_an_application_exits_three_when_a_tool_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1065,11 +1065,15 @@ class CLIInventoryTests(ServerConfigMixin):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config"
             self.write_servers(config, ("alpha", "admin@alpha.example.com"))
-            with patch("shiplord.cli.probe_capabilities", return_value={"helper_version": "0.1.0"}) as probe:
+            with patch("shiplord.cli.probe_capabilities", return_value={"helper_version": "0.1.0"}) as probe, \
+                 patch("shiplord.cli._probe_admin_noninteractive", return_value=False):
                 result = CliRunner().invoke(cli.app, ["doctor", "--server", "alpha", "--json"], env=self.env(config))
         self.assertEqual(result.exit_code, 0, result.output)
         data = json.loads(result.stdout)
         self.assertEqual((data["ok"], data["helper_version"]), (True, "0.1.0"))
+        self.assertTrue(data["helper_upgrade_recommended"])
+        self.assertFalse(data["admin_noninteractive"])
+        self.assertEqual(data["capabilities"], [])
         self.assertNotIn("partial", data)
         probe.assert_called_once_with("admin@alpha.example.com")  # still the single-server probe and default deadline
 
@@ -2102,11 +2106,76 @@ class CLIInventoryTests(ServerConfigMixin):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config"
             self.write_servers(config, ("hetzner-vm", "admin@host.example.com"))
-            with patch("shiplord.cli.probe_capabilities", return_value={"helper_version": "0.2.0", "actions": ["status"]}):
+            with patch("shiplord.cli.probe_capabilities", return_value={"helper_version": "0.2.0", "actions": ["status"]}), \
+                 patch("shiplord.cli._probe_admin_noninteractive", return_value=True):
                 server = CliRunner().invoke(cli.app, ["doctor", "--server", "hetzner-vm", "--json"], env=self.env(config))
         server_data = json.loads(server.stdout)
         self.assertEqual(server_data["helper_version"], "0.2.0")
         self.assertEqual(server_data["client"]["version"], __version__)
+        self.assertEqual(server_data["capabilities"], ["status"])
+        self.assertTrue(server_data["admin_noninteractive"])
+
+    def test_doctor_agent_preflight_local_and_server_scopes(self):
+        import subprocess
+        from shiplord.client import ClientError
+
+        # --local: missing docker & buildx keeps ok=True when ssh/git/gh exist, and parses docker config hostnames only.
+        with tempfile.TemporaryDirectory() as temp:
+            docker_dir = Path(temp) / "docker"
+            docker_dir.mkdir()
+            (docker_dir / "config.json").write_text(json.dumps({
+                "auths": {
+                    "https://index.docker.io/v1/": {"auth": "dXNlcjpzdXBlcnNlY3JldA=="},
+                    "ghcr.io": {"auth": "dXNlcjpzZWNyZXQy"},
+                    "  ": {"auth": "ignored"},
+                },
+                "credHelpers": {"ghcr.io": "osxkeychain", "https://registry.example.test/v2": "pass", "https://": "bad"},
+            }))
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(docker_dir)}), \
+                 patch("shiplord.cli.shutil.which", side_effect=lambda name: None if name == "docker" else f"/usr/bin/{name}"):
+                res = CliRunner().invoke(cli.app, ["doctor", "--local", "--json"])
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertNotIn("dXNlcjpzdXBlcnNlY3JldA", res.stdout)
+            self.assertNotIn("supersecret", res.stdout)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["checks"]["docker"])
+            self.assertFalse(data["checks"]["docker_buildx"])
+            self.assertEqual(data["checks"]["docker_registries"], ["docker.io", "ghcr.io", "registry.example.test"])
+
+            # Non-dict or missing config.json returns [] safely.
+            (docker_dir / "config.json").write_text("[]")
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(docker_dir)}):
+                self.assertEqual(cli._docker_config_registries(), [])
+            (docker_dir / "config.json").unlink()
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(docker_dir)}):
+                self.assertEqual(cli._docker_config_registries(), [])
+
+            # _docker_buildx_available handles success, failure, and OSError/TimeoutExpired.
+            with patch("shiplord.cli.shutil.which", return_value="/usr/bin/docker"):
+                with patch("shiplord.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                    self.assertTrue(cli._docker_buildx_available())
+                with patch("shiplord.cli.subprocess.run", side_effect=OSError("missing")):
+                    self.assertFalse(cli._docker_buildx_available())
+
+            # _probe_admin_noninteractive returns True on ok apps call, False on ClientError.
+            with patch("shiplord.cli.AdminClient") as admin_cls:
+                admin_cls.return_value.call.return_value = {"ok": True, "applications": []}
+                self.assertTrue(cli._probe_admin_noninteractive("admin@example.com"))
+                admin_cls.return_value.call.side_effect = ClientError("sudo needed", 3,
+                                                                      error_code="authorization_required")
+                self.assertFalse(cli._probe_admin_noninteractive("admin@example.com"))
+
+            # --server human output reports upgrade recommendation and non-interactive admin status.
+            config = Path(temp) / "config"
+            self.write_servers(config, ("prod", "admin@prod.example.com"))
+            with patch("shiplord.cli.probe_capabilities",
+                       return_value={"helper_version": "0.1.0", "actions": ["capabilities"]}), \
+                 patch("shiplord.cli._probe_admin_noninteractive", return_value=True):
+                human = CliRunner().invoke(cli.app, ["doctor", "--server", "prod"], env=self.env(config))
+            self.assertEqual(human.exit_code, 0, human.output)
+            self.assertIn("Helper upgrade recommended: run `shiplord server bootstrap prod`", human.stdout)
+            self.assertIn("Non-interactive admin: yes", human.stdout)
 
 
 class ServerUninstallTests(ServerConfigMixin):

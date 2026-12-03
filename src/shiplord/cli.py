@@ -15,7 +15,7 @@ from typing import Callable, NoReturn, Optional
 import typer
 
 from . import __version__
-from . import build, commands, github, output, setup as setup_module, tailscale, workflow
+from . import build, commands, github, output, registries, setup as setup_module, tailscale, workflow
 from .client import AdminClient, ClientError, HelperClient, bootstrap_server
 from .commands import CommandError
 from .configure import ConfigurationCancelled, ConfigurationError, configure_application, validate_repository
@@ -242,7 +242,8 @@ def doctor(local: bool = typer.Option(False, "--local", help="Check local prereq
         return
     if server:
         try:
-            response = probe_capabilities(load_server(server))
+            target = load_server(server)
+            response = probe_capabilities(target)
         except ManifestError as exc:
             _report({"ok": False, "error": str(exc)}, json_output)
             raise typer.Exit(2) from None
@@ -255,15 +256,28 @@ def doctor(local: bool = typer.Option(False, "--local", help="Check local prereq
         except TransportError as exc:
             _report({"ok": False, "error": str(exc)}, json_output)
             raise typer.Exit(3) from None
-        result = {"ok": True, "scope": "protocol capabilities only; server readiness and deployment access were not checked",
-                  "helper_version": response["helper_version"], "client": _client_details()}
+        helper_version = response["helper_version"]
+        upgrade = commands.helper_upgrade_recommended(helper_version, __version__)
+        admin_noninteractive = _probe_admin_noninteractive(target)
+        result = {
+            "ok": True,
+            "scope": "protocol capabilities only; server readiness and deployment access were not checked",
+            "helper_version": helper_version,
+            "helper_upgrade_recommended": upgrade,
+            "capabilities": list(response.get("actions") or []),
+            "admin_noninteractive": admin_noninteractive,
+            "client": _client_details(),
+        }
         if json_output:
             _emit(result)
         else:
             typer.echo(f"Target: server {server}")
             typer.echo("Outcome: protocol reachable")
             typer.echo(f"Client: shiplord {__version__} at {result['client']['executable']}")
-            typer.echo(f"Server helper: {response['helper_version']}")
+            typer.echo(f"Server helper: {helper_version}")
+            if upgrade:
+                typer.echo(f"Helper upgrade recommended: run `shiplord server bootstrap {server}`")
+            typer.echo(f"Non-interactive admin: {'yes' if admin_noninteractive else 'no'}")
         return
     if local or not _manifest_present():
         result = _local_checks()
@@ -405,10 +419,76 @@ def _manifest_present() -> bool:
     return Path("ship.toml").exists() or Path("ship.toml").is_symlink()
 
 
+def _docker_buildx_available() -> bool:
+    """True when local ``docker`` and its ``buildx`` plugin both work, without modifying any state."""
+    if not shutil.which("docker"):
+        return False
+    try:
+        result = subprocess.run(["docker", "buildx", "version"], capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _normalize_docker_registry_host(key: str) -> str | None:
+    """Extract a canonical registry hostname from a Docker config key; never touches credential values."""
+    text = key.strip()
+    if not text:
+        return None
+    if text in registries.login_keys("docker.io"):
+        return "docker.io"
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    host = text.split("/", 1)[0].strip().lower()
+    if not host:
+        return None
+    return "docker.io" if host in ("index.docker.io", "registry-1.docker.io") else registries.host_for_key(host)
+
+
+def _docker_config_registries() -> list[str]:
+    """Read configured registry hostnames from Docker's local config.json (keys only, never tokens)."""
+    config_dir = os.environ.get("DOCKER_CONFIG")
+    path = (Path(config_dir) if config_dir else Path.home() / ".docker") / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    hosts: set[str] = set()
+    for section in ("auths", "credHelpers"):
+        mapping = data.get(section)
+        if isinstance(mapping, dict):
+            for key in mapping:
+                if isinstance(key, str):
+                    host = _normalize_docker_registry_host(key)
+                    if host:
+                        hosts.add(host)
+    return sorted(hosts)
+
+
+def _probe_admin_noninteractive(target: str) -> bool:
+    """Check whether non-interactive admin sudo works on ``target``, without prompting or mutating state."""
+    client = AdminClient(target, prompt=None)
+    try:
+        client.call("apps", None, {}, timeout=5)
+        return True
+    except ClientError:
+        return False
+    finally:
+        client.close()
+
+
 def _local_checks() -> dict:
     """The local prerequisite report shared by `--local` and the fallback when no manifest is present."""
-    checks = {name: bool(shutil.which(name)) for name in ("ssh", "git", "gh")}
-    return {"ok": all(checks.values()), "scope": "local prerequisites only; server readiness was not checked",
+    core = {name: bool(shutil.which(name)) for name in ("ssh", "git", "gh")}
+    checks = {
+        **core,
+        "docker": bool(shutil.which("docker")),
+        "docker_buildx": _docker_buildx_available(),
+        "docker_registries": _docker_config_registries(),
+    }
+    return {"ok": all(core.values()), "scope": "local prerequisites only; server readiness was not checked",
             "checks": checks, "client": _client_details()}
 
 

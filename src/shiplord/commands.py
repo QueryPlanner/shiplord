@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import build, registries
+from . import __version__, build, registries
 from .environment import (DEFAULT_GENERATE_BYTES, EnvironmentError_, parse_assignment, parse_environment,
                           validate_generate_options, validate_key)
 from .client import AdminClient, ClientError, HelperClient, new_request_id, submit_and_wait
@@ -691,10 +691,13 @@ def application_doctor(manifest: dict, client: HelperClient, *, which=None, reso
     which = which or shutil.which
     checks: dict[str, dict] = {name: {"ok": bool(which(name))} for name in ("ssh", "git", "gh")}
     domain = manifest["http"]["api_domain"]
+    env_key_count: int | None = None
+    registry_configured: bool | None = None
     try:
         capabilities = client.call("capabilities")
         actions = capabilities["actions"]
-        checks["server_access"] = {"ok": True, "helper_version": capabilities["helper_version"],
+        helper_version = capabilities["helper_version"]
+        checks["server_access"] = {"ok": True, "helper_version": helper_version,
                                    "protocol": PROTOCOL_VERSION}
         checks["helper_actions"] = {"ok": "deploy" in actions, "actions": actions}
         status = client.call("status")["result"]["application"]
@@ -705,14 +708,36 @@ def application_doctor(manifest: dict, client: HelperClient, *, which=None, reso
             checks["application"]["hint"] = "run `shiplord recover`"
     except ClientError as error:
         checks["server_access"] = {"ok": False, "error": str(error)}
-        return error.code, {"ok": False, "checks": checks}
+        return error.code, {"ok": False, "provisioned": False, "checks": checks}
+    if APP_METADATA_FEATURE in actions:
+        try:
+            env_keys = client.call("env_keys")["result"].get("keys") or []
+            env_key_count = len(env_keys)
+        except ClientError:
+            pass
+        try:
+            reg_result = client.call("registry_status")["result"]
+            registry_configured = bool(reg_result.get("registries") or reg_result.get("owner_registries"))
+        except ClientError:
+            pass
     try:
         addresses = sorted({info[4][0] for info in (resolve or (lambda d: socket.getaddrinfo(d, 443, type=socket.SOCK_STREAM)))(domain)})
         checks["dns"] = {"ok": bool(addresses), "domain": domain, "addresses": addresses}
     except OSError:
         checks["dns"] = {"ok": False, "domain": domain, "hint": "create the DNS record for this hostname"}
     ok = all(check["ok"] for check in checks.values())
-    return (0 if ok else 3), {"ok": ok, "scope": "local tools, SSH access, helper, application, and DNS", "checks": checks}
+    payload: dict = {
+        "ok": ok,
+        "scope": "local tools, SSH access, helper, application, and DNS",
+        "provisioned": True,
+        "helper_upgrade_recommended": helper_upgrade_recommended(helper_version, __version__),
+        "checks": checks,
+    }
+    if env_key_count is not None:
+        payload["env_key_count"] = env_key_count
+    if registry_configured is not None:
+        payload["registry_configured"] = registry_configured
+    return (0 if ok else 3), payload
 
 
 def server_doctor(admin: AdminClient) -> tuple[int, dict]:
@@ -726,6 +751,15 @@ def server_applications(admin: AdminClient) -> tuple[int, dict]:
     """Read the registered applications from the server's root-only inventory."""
     result = admin.call("apps", None, {})
     return (0 if result["ok"] else 3), result
+
+
+def helper_upgrade_recommended(helper_version: object, client_version: object = __version__) -> bool:
+    """True when both versions are stable SemVer strings and the server helper lags this client."""
+    helper_match = _STABLE_RELEASE.fullmatch(helper_version) if isinstance(helper_version, str) else None
+    client_match = _STABLE_RELEASE.fullmatch(client_version) if isinstance(client_version, str) else None
+    if helper_match is None or client_match is None:
+        return False
+    return tuple(map(int, helper_match.groups())) < tuple(map(int, client_match.groups()))
 
 
 def inventory_support(version: object) -> str:

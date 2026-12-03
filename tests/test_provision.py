@@ -1425,6 +1425,22 @@ class AdminTests(ProvisionTestCase):
         self.assertEqual((code, response["error"]), (1, "failed"))
         self.assertNotIn("junk", json.dumps(response))
 
+    def test_matching_owner_registry_checks_only_matching_host_and_owner(self):
+        import base64
+        from shiplord.provision import matching_owner_registry
+
+        self.assertIsNone(matching_owner_registry(self.layout, None))
+        self.assertIsNone(matching_owner_registry(self.layout, "bad:repo"))
+        self.assertIsNone(matching_owner_registry(self.layout, "ghcr.io/example/orders"))
+        owner_dir = self.layout.owner_registry_logins / "ghcr.io" / "example"
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        auth = base64.b64encode(b"pullbot:secret").decode()
+        (owner_dir / "config.json").write_text(json.dumps({"auths": {"docker.io": {"auth": auth}}}))
+        self.assertIsNone(matching_owner_registry(self.layout, "ghcr.io/example/orders"))
+        (owner_dir / "config.json").write_text(json.dumps({"auths": {"ghcr.io": {"auth": auth}}}))
+        self.assertEqual(matching_owner_registry(self.layout, "ghcr.io/example/orders"),
+                         {"registry": "ghcr.io", "owner": "example", "username": "pullbot"})
+
 
 if __name__ == "__main__":
     unittest.main()

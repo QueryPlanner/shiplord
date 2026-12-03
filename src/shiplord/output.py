@@ -622,8 +622,10 @@ def render_doctor(result: dict, target: str, say: Say | None = None) -> None:
         say(f"  shiplord {client['version']}")
         say(f"  executable: {client['executable']}")
     checks = result.get("checks", {})
+    local_tools = ("ssh", "git", "gh", "docker", "docker_buildx", "docker_registries") if isinstance(
+        checks.get("docker"), bool) else ("ssh", "git", "gh")
     groups = (
-        ("Local tools", ("ssh", "git", "gh")),
+        ("Local tools", local_tools),
         ("Server baseline", ("os",)),
         ("Server access", ("server_access", "helper_actions", "helper")),
         ("Application", ("application", "applications", "consistency")),
@@ -633,7 +635,7 @@ def render_doctor(result: dict, target: str, say: Say | None = None) -> None:
     )
     shown = set()
     for title, names in groups:
-        present = [(name, checks[name]) for name in names if name in checks]
+        present = [(name, checks[name]) for name in names if name in checks and name not in shown]
         if not present:
             continue
         say(f"{title}:")

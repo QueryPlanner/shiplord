@@ -236,14 +236,18 @@ def _prepare(request: dict, destination: BinaryIO | None = None):
 
 def _metadata_action(session: "AppSession", action: str) -> dict:
     """Return read-only, non-secret metadata for the authorized application."""
-    from .provision import ProvisionError, manage_environment, manage_key, manage_registry
+    from .provision import ProvisionError, manage_environment, manage_key, manage_registry, matching_owner_registry
 
     layout, app = session.services.layout, session.application_id
     try:
         if action == "env_keys":
             return manage_environment(layout, app, "keys")
         if action == "registry_status":
-            return manage_registry(layout, app, "list")
+            result = manage_registry(layout, app, "list")
+            owner_login = matching_owner_registry(layout, session.registration.get("image_repository"))
+            if owner_login is not None:
+                result["owner_registries"] = [owner_login]
+            return result
         return manage_key(layout, app, "list")
     except ProvisionError as error:
         raise StateError(str(error)) from None
