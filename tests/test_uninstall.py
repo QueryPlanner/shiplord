@@ -323,6 +323,21 @@ class FailureTests(UninstallTestCase):
         self.assertTrue(self.layout.admin_sudoers.exists())
         self.assertIn("an admin sudoers file that Shiplord did not write", result2["retained"])
 
+    def test_uninstall_retains_owner_registry_credentials_and_removes_dir_after_logout(self):
+        from shiplord.provision import manage_owner_registry
+
+        manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="example",
+                              username="ownerbot", token="ghp_secret")
+        retained_run = self.run_uninstall()
+        self.assertTrue((self.layout.owner_registry_logins / "ghcr.io" / "example" / "config.json").is_file())
+        self.assertTrue(any("registry_logins" in note for note in retained_run["retained"]), retained_run["retained"])
+
+        # After removing the owner login, uninstall removes the now-empty registry_logins directory.
+        manage_owner_registry(self.layout, "logout", registry="ghcr.io", owner="example")
+        clean_run = self.run_uninstall()
+        self.assertFalse(self.layout.registry_logins.exists())
+        self.assertIn("registry_logins", clean_run["removed"]["directories"])
+
 
 class AdminActionTests(UninstallTestCase):
     def setUp(self):

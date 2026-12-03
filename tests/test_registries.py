@@ -89,6 +89,17 @@ class LoginPolicyTests(unittest.TestCase):
                 if isinstance(token, str) and token:
                     self.assertNotIn(token, str(caught.exception))
 
+    def test_owner_validation_and_repository_owner_extraction(self):
+        self.assertEqual(registries.validate_owner("QueryPlanner"), "queryplanner")
+        self.assertEqual(registries.validate_owner("my-org_1"), "my-org_1")
+        for bad in ("", " ", "../etc", "a/b", "_owners", ".", "..", "a" * 101, None):
+            with self.subTest(bad=bad), self.assertRaises(registries.RegistryPolicyError):
+                registries.validate_owner(bad)
+        self.assertEqual(registries.repository_owner("ghcr.io/queryplanner/app"), ("ghcr.io", "queryplanner"))
+        self.assertEqual(registries.repository_owner("ghcr.io/queryplanner/sub/app"), ("ghcr.io", "queryplanner"))
+        self.assertEqual(registries.repository_owner("docker.io/myns/app"), ("docker.io", "myns"))
+        self.assertEqual(registries.repository_owner("nginx"), ("docker.io", "library"))
+
 
 if __name__ == "__main__":
     unittest.main()

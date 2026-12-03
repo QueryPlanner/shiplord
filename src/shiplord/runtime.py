@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from . import registries
 from .environment import EnvironmentError_, load_environment_file
 from .layout import Layout
 from .shutdown import DEFAULT_ACTION, DEFAULT_TIMEOUT_SECONDS, FORCE_EXIT_SECONDS, policy
@@ -231,16 +232,51 @@ class DockerRuntime:
                              '{{.Config.StopSignal}}', image],
                             "prepare")
 
+    def _trusted_registry_dir(self, base: Path, *parts: str) -> Path | None:
+        """Return ``base / parts`` when every component is a non-symlink dir holding a trusted regular ``config.json``."""
+        current = base
+        for part in ("", *parts):
+            if part:
+                current = current / part
+            try:
+                info = os.lstat(current)
+            except OSError:
+                return None
+            if not stat.S_ISDIR(info.st_mode) or (os.geteuid() == 0 and info.st_uid != 0):
+                return None
+        config = current / "config.json"
+        try:
+            info = os.lstat(config)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or (os.geteuid() == 0 and info.st_uid != 0):
+            return None
+        return current
+
+    def _pull_config_dir(self, registration: dict) -> Path | None:
+        """Resolve Docker pull credentials: per-app first, then matching owner-scoped default, else None."""
+        per_app = self._trusted_registry_dir(self.layout.registry_logins, registration["application_id"])
+        if per_app is not None:
+            return per_app
+        repository = registration.get("image_repository")
+        if not isinstance(repository, str):
+            return None
+        try:
+            host, owner = registries.repository_owner(repository)
+        except registries.RegistryPolicyError:
+            return None
+        return self._trusted_registry_dir(self.layout.registry_logins, "_owners", host, owner)
+
     def _pull(self, registration: dict, image: str, phase: str = "prepare", failure: str = "") -> None:
-        """Fetch one pinned image with this application's own read-only login.
+        """Fetch one pinned image with this application's own read-only login, or matching owner default.
 
         This is the one place a pull happens: ``pull`` runs it before the host-wide lock, ``prepare`` reuses it when
         the verified image is absent, and a start reuses it when a restore finds the image pruned. ``failure`` is the
         message to raise instead of the generic one, for a caller that must not repeat the pull's raw output.
         """
         self._require_free_disk(phase)
-        login = self.layout.registry_logins / registration["application_id"]
-        config = ["--config", str(login)] if (login / "config.json").is_file() else []  # this app's read-only login
+        login = self._pull_config_dir(registration)
+        config = ["--config", str(login)] if login is not None else []
         pulled = self._docker([*config, "pull", "--quiet", image], phase, timeout=PULL_TIMEOUT_SECONDS)
         if pulled.code == 0:
             return
