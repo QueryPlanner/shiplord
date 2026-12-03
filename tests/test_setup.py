@@ -239,9 +239,17 @@ class FakeHostSequenceTests(unittest.TestCase):
         self.assertIn("check-ci", self.host.calls)
 
     def test_a_generic_application_runs_the_local_steps_with_skip_ci(self):
-        result = self.run_setup("--json", "--skip-ci", "--template", "generic")
+        result = self.run_setup("--json", "--skip-ci", "--template", "generic",
+                                "--storage-path", "/data", "--readiness-timeout", "120",
+                                "--shutdown-timeout", "90", "--shutdown-action", "fail")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(load_manifest(self.project / "ship.toml")["template"], "generic")
+        written = load_manifest(self.project / "ship.toml")
+        self.assertEqual(written["template"], "generic")
+        self.assertEqual(written["storage"]["container_path"], "/data")
+        self.assertEqual((written["deploy"]["readiness_timeout_seconds"],
+                          written["deploy"]["shutdown_timeout_seconds"],
+                          written["deploy"]["shutdown_timeout_action"]),
+                         (120, 90, "fail"))
         self.assertNotIn("github", self.host.calls)
 
     def test_rerun_repeats_the_repeatable_steps(self):

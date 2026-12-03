@@ -334,3 +334,64 @@ class InteractiveConfigureTests(unittest.TestCase):
         self.assertNotIn("Image repository", result.output)
         self.assertIn("Detected the image repository owner/orders from the git remote origin.", result.output)
         self.assertEqual(load_manifest(self.project / "ship.toml")["github"]["repository"], "owner/orders")
+
+    def test_storage_and_deploy_flags_write_validated_manifest_and_report_json(self):
+        with patch.dict(os.environ, self.env):
+            res = CliRunner().invoke(
+                app,
+                ["configure", "--server", "production", "--api-domain", "app.example.com", "--no-frontend",
+                 "--template", "generic", "--storage-path", "/data", "--readiness-timeout", "120",
+                 "--shutdown-timeout", "120", "--shutdown-action", "fail", "--json"],
+            )
+        self.assertEqual(res.exit_code, 0, res.output)
+        payload = json.loads(res.stdout)
+        self.assertEqual((payload["storage_path"], payload["readiness_timeout_seconds"],
+                          payload["shutdown_timeout_seconds"], payload["shutdown_timeout_action"]),
+                         ("/data", 120, 120, "fail"))
+        manifest = load_manifest(self.project / "ship.toml")
+        self.assertEqual(manifest["storage"]["container_path"], "/data")
+        self.assertEqual((manifest["deploy"]["readiness_timeout_seconds"],
+                          manifest["deploy"]["shutdown_timeout_seconds"],
+                          manifest["deploy"]["shutdown_timeout_action"]),
+                         (120, 120, "fail"))
+
+    def test_default_configure_without_storage_or_deploy_flags_stays_byte_identical(self):
+        with patch.dict(os.environ, self.env):
+            res = CliRunner().invoke(
+                app,
+                ["configure", "--server", "production", "--api-domain", "app.example.com", "--no-frontend",
+                 "--name", "orders", "--template", "generic", "--json"],
+            )
+        self.assertEqual(res.exit_code, 0, res.output)
+        expected = (
+            'schema_version = 1\nname = "orders"\nserver = "production"\ntemplate = "generic"\nruntime = "docker"\n\n'
+            '[http]\napi_domain = "app.example.com"\nfrontend_origins = []\ncontainer_port = 8080\n'
+            'readiness_path = "/ready"\n\n'
+            '[resources]\nmemory_mb = 512\n\n'
+            '[deploy]\nreadiness_timeout_seconds = 90\nretain_successful_releases = 2\n'
+        )
+        self.assertEqual((self.project / "ship.toml").read_text(), expected)
+        payload = json.loads(res.stdout)
+        self.assertNotIn("storage_path", payload)
+        self.assertNotIn("shutdown_timeout_seconds", payload)
+        self.assertNotIn("shutdown_timeout_action", payload)
+
+    def test_invalid_storage_or_deploy_flags_or_native_docker_only_flags_write_nothing(self):
+        bad_cases = (
+            ["--runtime", "native", "--storage-path", "/data"],
+            ["--runtime", "native", "--shutdown-timeout", "30"],
+            ["--runtime", "native", "--shutdown-action", "fail"],
+            ["--storage-path", "relative/data"],
+            ["--readiness-timeout", "0"],
+            ["--shutdown-timeout", "99999"],
+            ["--shutdown-action", "kill"],
+        )
+        for extra in bad_cases:
+            with self.subTest(extra=extra), patch.dict(os.environ, self.env):
+                res = CliRunner().invoke(
+                    app,
+                    ["configure", "--server", "production", "--api-domain", "app.example.com",
+                     "--no-frontend", "--template", "generic", *extra, "--json"],
+                )
+                self.assertEqual(res.exit_code, 2, res.output)
+                self.assertFalse((self.project / "ship.toml").exists())
