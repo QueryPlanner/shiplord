@@ -1314,6 +1314,7 @@ class CLIInventoryTests(ServerConfigMixin):
                     with patch("shiplord.cli.sys.stdin", io.StringIO("ghp_token_value\n")), \
                          redirect_stdout(io.StringIO()) as reg_out:
                         cli.registry_login_command(username="bot", token_file=None, token_stdin=True,
+                                                   from_gh=False, github_user=None, allow_broad_scopes=False,
                                                    registry="ghcr.io", json_output=True)
 
                 self.assertEqual(json.loads(env_out.getvalue())["keys"], ["API_KEY"])
@@ -1657,6 +1658,76 @@ class CLIInventoryTests(ServerConfigMixin):
                         cli.app, ["env", "generate", "BALLOT_SECRET", "--if-missing"], env=self.env(config))
                     self.assertEqual(kept.exit_code, 0, kept.output)
                     self.assertIn("existing variable kept unchanged", kept.stdout)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_registry_login_from_gh_and_github_user_forwarding(self):
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("production", "admin@prod.example.com"))
+            app_dir = root / "app"
+            app_dir.mkdir()
+            (app_dir / "ship.toml").write_text(MANIFEST)
+
+            seen: list[dict] = []
+
+            def fake_runner(command: list[str], payload: bytes, timeout: float):
+                req = read_frame(io.BytesIO(payload))
+                seen.append(req)
+                return _frame({"status": "ok", "request_id": req["request_id"],
+                               "result": {"registries": [{"registry": "ghcr.io", "username": "QueryPlanner"}]}}), b"", 0
+
+            real_admin = cli.AdminClient
+            old_cwd = Path.cwd()
+            os.chdir(app_dir)
+            try:
+                with patch("shiplord.cli.AdminClient", side_effect=lambda t, prompt=None: real_admin(t, prompt=prompt, runner=fake_runner)), \
+                     patch("shiplord.cli.github.ghcr_login_from_gh", return_value=("QueryPlanner", "ghp_from_gh_secret")) as from_gh:
+                    # Reject docker.io with --from-gh, missing username without --from-gh, and conflicting sources.
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["registry", "login", "--from-gh", "--registry", "docker.io", "--json"],
+                        env=self.env(config)).exit_code, 2)
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["registry", "login", "--token-stdin", "--json"],
+                        input="tok\n", env=self.env(config)).exit_code, 2)
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["registry", "login", "--from-gh", "--token-stdin", "--json"],
+                        input="tok\n", env=self.env(config)).exit_code, 2)
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["registry", "login", "--username", "bot", "--token-file", str(root / "missing"), "--json"],
+                        env=self.env(config)).exit_code, 2)
+
+                    res = CliRunner().invoke(
+                        cli.app, ["registry", "login", "--from-gh", "--github-user", "QueryPlanner", "--json"],
+                        env=self.env(config))
+                    self.assertEqual(res.exit_code, 0, res.output)
+                    self.assertNotIn("ghp_from_gh_secret", res.output)
+                    from_gh.assert_called_once_with(github_user="QueryPlanner", allow_broad_scopes=False)
+                    self.assertEqual(seen[0]["arguments"]["username"], "QueryPlanner")
+                    self.assertEqual(seen[0]["arguments"]["token"], "ghp_from_gh_secret")
+
+                # --github-user forwarded on github status, check-ci, rotate-key.
+                with patch("shiplord.cli.github.github_client", return_value=Mock()) as gh_factory, \
+                     patch("shiplord.cli.github.github_status", return_value=(0, {"ok": True})), \
+                     patch("shiplord.cli.github.check_ci", return_value=(0, {"ok": True})), \
+                     patch("shiplord.cli.github.rotate_key", return_value={"ok": True}):
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["github", "status", "--github-user", "QueryPlanner", "--json"],
+                        env=self.env(config)).exit_code, 0)
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["github", "check-ci", "--github-user", "QueryPlanner", "--json"],
+                        env=self.env(config)).exit_code, 0)
+                    self.assertEqual(CliRunner().invoke(
+                        cli.app, ["github", "rotate-key", "--github-user", "QueryPlanner", "--json"],
+                        env=self.env(config)).exit_code, 0)
+                self.assertEqual([c.args for c in gh_factory.call_args_list],
+                                 [("QueryPlanner",), ("QueryPlanner",), ("QueryPlanner",)])
             finally:
                 os.chdir(old_cwd)
 

@@ -1233,24 +1233,44 @@ def _tailscale_settings(client_id: Optional[str], audience: Optional[str], tags:
 
 
 @registry_app.command("login", rich_help_panel="Administration")
-def registry_login_command(username: str = typer.Option(..., "--username"),
-                           token_file: Optional[Path] = typer.Option(None, "--token-file", help="File holding the token."),
-                           token_stdin: bool = typer.Option(False, "--token-stdin", help="Read the token from stdin."),
-                           registry: str = typer.Option("ghcr.io", "--registry",
-                                                        help="Registry host: ghcr.io (default) or docker.io."),
-                           json_output: bool = typer.Option(False, "--json")) -> None:
+def registry_login_command(
+        username: Optional[str] = typer.Option(None, "--username",
+                                               help="Registry username (optional with --from-gh)."),
+        token_file: Optional[Path] = typer.Option(None, "--token-file", help="File holding the token."),
+        token_stdin: bool = typer.Option(False, "--token-stdin", help="Read the token from stdin."),
+        from_gh: bool = typer.Option(False, "--from-gh",
+                                     help="Read a GHCR token from `gh` and check its OAuth scopes."),
+        github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                  help="GitHub account for --from-gh (or SHIPLORD_GH_USER)."),
+        allow_broad_scopes: bool = typer.Option(False, "--allow-broad-scopes",
+                                                help="Allow --from-gh tokens that also carry write scopes."),
+        registry: str = typer.Option("ghcr.io", "--registry",
+                                     help="Registry host: ghcr.io (default) or docker.io."),
+        json_output: bool = typer.Option(False, "--json")) -> None:
     """Give this application a read-only registry login. The token is never taken from the command line."""
     manifest = _manifest(json_output)
 
     def action() -> tuple[int, dict]:
-        if token_stdin == (token_file is not None):
-            raise CommandError("provide the token with exactly one of --token-file and --token-stdin")
-        try:
-            token = (sys.stdin.read() if token_stdin else token_file.read_text(encoding="utf-8")).strip()
-        except (OSError, UnicodeDecodeError):
-            raise CommandError("could not read the token") from None
-        commands.validate_registry_login(registry, username, token)
-        return commands.registry_login(manifest, _admin(manifest, json_output), registry=registry, username=username, token=token)
+        sources = sum((token_stdin, token_file is not None, from_gh))
+        if sources != 1:
+            raise CommandError("provide the token with exactly one of --token-file, --token-stdin, and --from-gh")
+        if from_gh:
+            if registry != "ghcr.io":
+                raise CommandError("--from-gh is only supported with --registry ghcr.io", 2)
+            gh_login, token = github.ghcr_login_from_gh(github_user=github_user,
+                                                        allow_broad_scopes=allow_broad_scopes)
+            resolved_user = username or gh_login
+        else:
+            if username is None:
+                raise CommandError("--username is required unless --from-gh is used", 2)
+            try:
+                token = (sys.stdin.read() if token_stdin else token_file.read_text(encoding="utf-8")).strip()
+            except (OSError, UnicodeDecodeError):
+                raise CommandError("could not read the token") from None
+            resolved_user = username
+        commands.validate_registry_login(registry, resolved_user, token)
+        return commands.registry_login(manifest, _admin(manifest, json_output), registry=registry,
+                                       username=resolved_user, token=token)
     _execute(action, json_output, lambda code, result: output.render_registry(
         result, f"{manifest['name']} on {manifest['server']}", "login"))
 
@@ -1352,7 +1372,7 @@ def _github_setup(manifest: dict, repository: Optional[str], *, json_output: boo
                   quality_workflow: Optional[str] = None, no_quality_workflow: bool = False,
                   force_workflow: bool = False, upgrade_workflow: bool = False,
                   build_command: Optional[str] = None, binary_path: Optional[str] = None,
-                  admin: AdminClient | None = None) -> tuple[int, dict]:
+                  github_user: Optional[str] = None, admin: AdminClient | None = None) -> tuple[int, dict]:
     """Create the CI key, secret, variables, and workflow for an application. Shared by `github setup` and `setup`."""
     if quality_workflow is not None and no_quality_workflow:
         raise CommandError("choose either --quality-workflow or --no-quality-workflow")
@@ -1365,7 +1385,7 @@ def _github_setup(manifest: dict, repository: Optional[str], *, json_output: boo
     github.validate_setup_request(manifest, repository)
     branch = github.resolve_deployment_branch(manifest, deployment_branch)  # before asking for anything
     given = _tailscale_settings(tailscale_client_id, tailscale_audience, tailscale_tags)
-    gh = github.GitHub()
+    gh = github.github_client(github_user)
     if interactive is None:
         interactive = sys.stdin.isatty() and not json_output
     tags = [tag for tag in given.get("SHIPLORD_TS_TAGS", "").split(",") if tag]
@@ -1413,6 +1433,8 @@ def github_setup_command(repo: Optional[str] = typer.Option(None, "--repo", help
                          upgrade_workflow: bool = typer.Option(False, "--upgrade-workflow",
                                                                help="Only refresh the action pins in the generated "
                                                                     "workflows; the other options are ignored."),
+                         github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                                   help="GitHub account to use (or SHIPLORD_GH_USER)."),
                          json_output: bool = typer.Option(False, "--json")) -> None:
     """Create the CI key, store it in GitHub, set the repository variables, and write the release workflow.
 
@@ -1429,7 +1451,7 @@ def github_setup_command(repo: Optional[str] = typer.Option(None, "--repo", help
                                    deployment_branch=deployment_branch, quality_workflow=quality_workflow,
                                    no_quality_workflow=no_quality_workflow, force_workflow=force_workflow,
                                    build_command=build_command, binary_path=binary_path,
-                                   upgrade_workflow=upgrade_workflow), json_output, renderer)
+                                   upgrade_workflow=upgrade_workflow, github_user=github_user), json_output, renderer)
 
 
 @app.command(rich_help_panel="Setup")
@@ -1461,6 +1483,8 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
           token_file: Optional[Path] = typer.Option(None, "--token-file"),
           token_stdin: bool = typer.Option(False, "--token-stdin"),
           repo: Optional[str] = typer.Option(None, "--repo", help="owner/repository; default: ship.toml's [github]."),
+          github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                    help="GitHub account to use (or SHIPLORD_GH_USER)."),
           ci_host: Optional[str] = typer.Option(None, "--ci-host"),
           tooling_ref: Optional[str] = typer.Option(None, "--tooling-ref"),
           platforms: str = typer.Option("linux/amd64", "--platforms"),
@@ -1566,7 +1590,8 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
         code, result = _github_setup(current, repository, json_output=json_output, interactive=interactive,
                                      ci_host=ci_host, tooling_ref=tooling_ref, platforms=platforms,
                                      tailscale_client_id=tailscale_client_id, tailscale_audience=tailscale_audience,
-                                     tailscale_tags=tailscale_tags, force_workflow=force_workflow, admin=admin())
+                                     tailscale_tags=tailscale_tags, force_workflow=force_workflow,
+                                     github_user=github_user, admin=admin())
         state["manifest"] = None  # github setup writes [github] into ship.toml
         return code, result
 
@@ -1589,7 +1614,7 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
             manifest, run=run_github,
             complete=lambda current: github.setup_complete(current, project=directory, repository=repository)))
         steps.append(setup_module.check_ci_step(
-            manifest, lambda current: github.check_ci(current, gh=github.GitHub(), timeout=ci_timeout)))
+            manifest, lambda current: github.check_ci(current, gh=github.github_client(github_user), timeout=ci_timeout)))
 
     def report(index: int, total: int, step: str, status: str) -> None:
         if not json_output and status == "running":
@@ -1614,10 +1639,12 @@ def setup(server: Optional[str] = typer.Option(None, "--server", help="Registere
 
 @github_app.command("check-ci", rich_help_panel="Administration")
 def github_check_ci_command(timeout: int = typer.Option(1200, "--timeout", help="Seconds to wait for the run."),
+                            github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                                      help="GitHub account to use (or SHIPLORD_GH_USER)."),
                             json_output: bool = typer.Option(False, "--json")) -> None:
     """Run the release workflow in check-only mode: join Tailscale, log in with the CI key, deploy nothing."""
     manifest = _manifest(json_output)
-    _execute(lambda: github.check_ci(manifest, gh=github.GitHub(), timeout=timeout), json_output,
+    _execute(lambda: github.check_ci(manifest, gh=github.github_client(github_user), timeout=timeout), json_output,
              lambda code, result: output.render_github_check_ci(
                  result, f"{manifest['name']} on {manifest['server']}"))
 
@@ -1635,23 +1662,28 @@ def github_check_pins_command(json_output: bool = typer.Option(False, "--json"))
 
 @github_app.command("status", rich_help_panel="Administration")
 def github_status_command(check_server: bool = typer.Option(False, "--check-server", help="Also confirm the key on the server."),
+                          github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                                    help="GitHub account to use (or SHIPLORD_GH_USER)."),
                           json_output: bool = typer.Option(False, "--json")) -> None:
     """Check the repository access, secret, variables, workflow, CI key, and the last workflow run."""
     manifest = _manifest(json_output)
-    _execute(lambda: github.github_status(manifest, project=Path.cwd(), gh=github.GitHub(),
+    _execute(lambda: github.github_status(manifest, project=Path.cwd(), gh=github.github_client(github_user),
                                           admin=_admin(manifest, json_output) if check_server else None), json_output,
              lambda code, result: output.render_github_status(
                  result, f"{manifest['name']} on {manifest['server']}"))
 
 
 @github_app.command("rotate-key", rich_help_panel="Administration")
-def github_rotate_key(json_output: bool = typer.Option(False, "--json")) -> None:
+def github_rotate_key(github_user: Optional[str] = typer.Option(None, "--github-user",
+                                                                help="GitHub account to use (or SHIPLORD_GH_USER)."),
+                      json_output: bool = typer.Option(False, "--json")) -> None:
     """Replace the CI key: add and prove the new one, update GitHub, then revoke the old one."""
     manifest = _manifest(json_output)
 
     def action() -> tuple[int, dict]:
         target = load_server(manifest["server"])
-        return 0, github.rotate_key(manifest, admin=_admin_target(target, json_output), gh=github.GitHub(), admin_target=target)
+        return 0, github.rotate_key(manifest, admin=_admin_target(target, json_output),
+                                    gh=github.github_client(github_user), admin_target=target)
     _execute(action, json_output, lambda code, result: output.render_github_rotate_key(
         result, f"{manifest['name']} on {manifest['server']}"))
 

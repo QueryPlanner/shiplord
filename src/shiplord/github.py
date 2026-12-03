@@ -62,14 +62,110 @@ class GhResult:
 Gh = Callable[[list[str], bytes | None], GhResult]
 
 
-def run_gh(argv: list[str], stdin: bytes | None = None) -> GhResult:
+GH_USER_ENV = "SHIPLORD_GH_USER"
+_GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+BROAD_GHCR_SCOPES = frozenset({"write:packages", "repo", "delete:packages", "admin:org"})
+
+
+def run_gh(argv: list[str], stdin: bytes | None = None, *, env: dict[str, str] | None = None) -> GhResult:
     try:
-        result = subprocess.run(["gh", *argv], input=stdin, capture_output=True, timeout=120, check=False)
+        result = subprocess.run(["gh", *argv], input=stdin, capture_output=True, timeout=120, check=False, env=env)
     except FileNotFoundError:
         raise GitHubError("the GitHub CLI (gh) is not installed", 3) from None
     except (OSError, subprocess.TimeoutExpired):
         raise GitHubError("the GitHub CLI did not complete", 3) from None
     return GhResult(result.returncode, result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace"))
+
+
+def resolve_github_user(github_user: str | None = None,
+                        environ: dict[str, str] | os._Environ[str] | None = None) -> str | None:
+    """Resolve an optional GitHub login from ``--github-user`` or ``SHIPLORD_GH_USER``."""
+    env = os.environ if environ is None else environ
+    value = github_user if github_user is not None else (env.get(GH_USER_ENV) or None)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _GH_LOGIN.fullmatch(value):
+        raise GitHubError("invalid GitHub username", 2)
+    return value
+
+
+def resolve_gh_token(github_user: str | None = None, *, runner: Gh = run_gh) -> str:
+    """Read an account-scoped token from ``gh auth token`` without switching the active global account."""
+    argv = ["auth", "token", "--hostname", "github.com"]
+    if github_user is not None:
+        argv.extend(["--user", github_user])
+    result = runner(argv, None)
+    token = result.stdout.strip()
+    if result.code != 0 or not token:
+        who = f" for account {github_user!r}" if github_user else ""
+        raise GitHubError(f"GitHub CLI is not authenticated{who}; run `gh auth login`", 3)
+    return token
+
+
+def scoped_gh_runner(token: str, *, base_runner=run_gh,
+                     environ: dict[str, str] | os._Environ[str] | None = None) -> Gh:
+    """Return a 2-arg ``gh`` runner that passes ``GH_TOKEN`` only via subprocess environment."""
+    scoped_env = dict(os.environ if environ is None else environ)
+    scoped_env["GH_TOKEN"] = token
+
+    def run(argv: list[str], stdin: bytes | None = None) -> GhResult:
+        return base_runner(argv, stdin, env=scoped_env)
+
+    return run
+
+
+def github_client(github_user: str | None = None, *, runner=run_gh,
+                  environ: dict[str, str] | os._Environ[str] | None = None) -> "GitHub":
+    """Return a ``GitHub`` client scoped to ``--github-user`` / ``SHIPLORD_GH_USER`` when specified."""
+    login = resolve_github_user(github_user, environ)
+    if login is None:
+        return GitHub(runner=runner)
+    token = resolve_gh_token(login, runner=runner)
+    return GitHub(runner=scoped_gh_runner(token, base_runner=runner, environ=environ))
+
+
+def _parse_oauth_scopes_and_login(raw_http: str) -> tuple[set[str], str]:
+    """Extract ``x-oauth-scopes`` from response headers (never body) and ``login`` from JSON body."""
+    if "\r\n\r\n" in raw_http:
+        head, body = raw_http.split("\r\n\r\n", 1)
+    elif "\n\n" in raw_http:
+        head, body = raw_http.split("\n\n", 1)
+    else:
+        raise GitHubError("unexpected response from `gh api --include user`", 3)
+    scopes: set[str] = set()
+    for line in head.splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "x-oauth-scopes":
+            scopes = {part.strip() for part in value.split(",") if part.strip()}
+            break
+    try:
+        data = json.loads(body)
+        login = data["login"]
+    except (ValueError, KeyError, TypeError):
+        raise GitHubError("unexpected user response from GitHub API", 3) from None
+    if not isinstance(login, str) or not _GH_LOGIN.fullmatch(login):
+        raise GitHubError("unexpected user response from GitHub API", 3)
+    return scopes, login
+
+
+def ghcr_login_from_gh(*, github_user: str | None = None, allow_broad_scopes: bool = False,
+                       runner=run_gh, environ: dict[str, str] | os._Environ[str] | None = None) -> tuple[str, str]:
+    """Read a GHCR token from ``gh``, require ``read:packages``, and refuse broad write scopes by default."""
+    login_opt = resolve_github_user(github_user, environ)
+    token = resolve_gh_token(login_opt, runner=runner)
+    scoped = scoped_gh_runner(token, base_runner=runner, environ=environ)
+    response = scoped(["api", "--include", "user"], None)
+    if response.code != 0:
+        raise GitHubError("could not inspect GitHub token scopes via `gh api user`", 3)
+    scopes, login = _parse_oauth_scopes_and_login(response.stdout)
+    if "read:packages" not in scopes:
+        raise GitHubError("the GitHub CLI token lacks the `read:packages` scope; create a read-only token "
+                          "with `read:packages` or run `gh auth refresh -s read:packages`", 3)
+    broad = sorted(scopes & BROAD_GHCR_SCOPES)
+    if broad and not allow_broad_scopes:
+        raise GitHubError(f"refusing broad GitHub token scopes ({', '.join(broad)}); create a read-only "
+                          "token with only `read:packages`, or pass --allow-broad-scopes to override", 2)
+    return login, token
 
 
 class GitHub:

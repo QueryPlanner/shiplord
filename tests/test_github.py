@@ -1144,3 +1144,99 @@ class CheckCiTests(unittest.TestCase):
         with self.assertRaises(GitHubError):
             check_ci(manifest(), gh=self.gh)
         self.assertEqual(self.gh_runner.calls, [])
+
+
+class MultiAccountAndGhcrTests(unittest.TestCase):
+    def test_github_client_scopes_token_in_env_without_switching_account(self):
+        seen: list[tuple[list[str], dict | None]] = []
+
+        def fake_run(argv, stdin=None, *, env=None):
+            seen.append((list(argv), env))
+            if argv[:2] == ["auth", "token"]:
+                if "--user" in argv and argv[argv.index("--user") + 1] == "ghost":
+                    return GhResult(1, "", "not logged in")
+                return GhResult(0, "gho_scoped_secret_token\n", "")
+            return GhResult(0, "personal-user\n", "")
+
+        # No user / no env -> uses default runner without calling auth token.
+        default_gh = github.github_client(None, runner=fake_run, environ={})
+        self.assertEqual(default_gh.account(), "personal-user")
+        self.assertEqual([c[0] for c in seen], [["api", "user", "--jq", ".login"]])
+
+        # Explicit user -> calls gh auth token --user and injects GH_TOKEN via env only.
+        seen.clear()
+        scoped = github.github_client("QueryPlanner", runner=fake_run, environ={"PATH": "/usr/bin"})
+        self.assertEqual(scoped.account(), "personal-user")
+        self.assertEqual(seen[0][0], ["auth", "token", "--hostname", "github.com", "--user", "QueryPlanner"])
+        self.assertIsNone(seen[0][1])
+        self.assertEqual(seen[1][0], ["api", "user", "--jq", ".login"])
+        self.assertEqual(seen[1][1]["GH_TOKEN"], "gho_scoped_secret_token")
+        self.assertNotIn("switch", " ".join(sum((c[0] for c in seen), [])))
+
+        # SHIPLORD_GH_USER fallback works too.
+        seen.clear()
+        env_scoped = github.github_client(None, runner=fake_run, environ={"SHIPLORD_GH_USER": "work-user"})
+        self.assertEqual(env_scoped.account(), "personal-user")
+        self.assertEqual(seen[0][0], ["auth", "token", "--hostname", "github.com", "--user", "work-user"])
+
+        # Explicit env reaches subprocess.run directly without mutating os.environ.
+        fake_cp = type("CP", (), {"returncode": 0, "stdout": b"ok", "stderr": b""})()
+        with patch("shiplord.github.subprocess.run", return_value=fake_cp) as sub:
+            github.run_gh(["api", "user"], env={"GH_TOKEN": "scoped-val"})
+        self.assertEqual(sub.call_args.kwargs["env"], {"GH_TOKEN": "scoped-val"})
+
+        # Invalid username -> exit 2; unauthenticated user -> exit 3.
+        with self.assertRaises(GitHubError) as bad_user:
+            github.github_client("bad user!", runner=fake_run, environ={})
+        self.assertEqual(bad_user.exception.code, 2)
+        with self.assertRaises(GitHubError) as unauth:
+            github.github_client("ghost", runner=fake_run, environ={})
+        self.assertEqual(unauth.exception.code, 3)
+
+    def test_ghcr_login_from_gh_enforces_scopes_and_never_leaks_token(self):
+        def make_runner(api_result: GhResult, token_out: str = "ghp_secret_abc\n"):
+            def runner(argv, stdin=None, *, env=None):
+                if argv[:2] == ["auth", "token"]:
+                    return GhResult(0, token_out, "")
+                self.assertEqual(env["GH_TOKEN"], token_out.strip())
+                return api_result
+            return runner
+
+        # 1. Read-only read:packages succeeds.
+        ok_resp = GhResult(0, "HTTP/2.0 200 OK\r\nX-OAuth-Scopes: read:packages\r\n\r\n{\"login\":\"QueryPlanner\"}", "")
+        self.assertEqual(
+            github.ghcr_login_from_gh(github_user="QueryPlanner", runner=make_runner(ok_resp), environ={}),
+            ("QueryPlanner", "ghp_secret_abc"),
+        )
+
+        # 2. Missing read:packages (including body spoofing and LF-only headers) refused with exit 3.
+        spoof = GhResult(0, "HTTP/2.0 200 OK\nContent-Type: application/json\n\n"
+                            "{\"login\":\"QueryPlanner\",\"bio\":\"X-OAuth-Scopes: read:packages\"}", "")
+        with self.assertRaises(GitHubError) as missing:
+            github.ghcr_login_from_gh(runner=make_runner(spoof), environ={})
+        self.assertEqual(missing.exception.code, 3)
+        self.assertNotIn("ghp_secret_abc", str(missing.exception))
+
+        # 3. Broad write scopes refused with exit 2 unless allow_broad_scopes=True.
+        broad = GhResult(0, "HTTP/2.0 200 OK\r\nX-OAuth-Scopes: read:packages, write:packages, repo\r\n\r\n"
+                            "{\"login\":\"QueryPlanner\"}", "")
+        with self.assertRaises(GitHubError) as refused:
+            github.ghcr_login_from_gh(runner=make_runner(broad), environ={})
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("--allow-broad-scopes", str(refused.exception))
+        self.assertNotIn("ghp_secret_abc", str(refused.exception))
+        self.assertEqual(
+            github.ghcr_login_from_gh(allow_broad_scopes=True, runner=make_runner(broad), environ={}),
+            ("QueryPlanner", "ghp_secret_abc"),
+        )
+
+        # 4. Failed API call, malformed HTTP response, or malformed user JSON -> exit 3.
+        for bad_res in (
+            GhResult(1, "", "boom"),
+            GhResult(0, "no header separator", ""),
+            GhResult(0, "HTTP/2.0 200 OK\r\nX-OAuth-Scopes: read:packages\r\n\r\nnot-json", ""),
+            GhResult(0, "HTTP/2.0 200 OK\r\nX-OAuth-Scopes: read:packages\r\n\r\n{\"login\":\"bad login!\"}", ""),
+        ):
+            with self.subTest(bad_res=bad_res), self.assertRaises(GitHubError) as caught:
+                github.ghcr_login_from_gh(runner=make_runner(bad_res), environ={})
+            self.assertEqual(caught.exception.code, 3)
