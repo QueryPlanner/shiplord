@@ -100,15 +100,25 @@ def create_manifest(directory: Path, name: str, server: str, api_domain: str,
                     origins: list[str], runtime: str = "docker", template: str = "google-adk", *,
                     hostnames: Sequence[str] | None = None, www_redirect: bool = False,
                     container_port: int = DEFAULT_CONTAINER_PORT, readiness_path: str = DEFAULT_READINESS_PATH,
-                    memory_mb: int = DEFAULT_MEMORY_MB, image_repository: str | None = None) -> Path:
+                    memory_mb: int = DEFAULT_MEMORY_MB, image_repository: str | None = None,
+                    storage_path: str | None = None, readiness_timeout_seconds: int = 90,
+                    shutdown_timeout_seconds: int | None = None,
+                    shutdown_timeout_action: str | None = None) -> Path:
+    deploy: dict = {"readiness_timeout_seconds": readiness_timeout_seconds, "retain_successful_releases": 2}
+    if shutdown_timeout_seconds is not None:
+        deploy["shutdown_timeout_seconds"] = shutdown_timeout_seconds
+    if shutdown_timeout_action is not None:
+        deploy["shutdown_timeout_action"] = shutdown_timeout_action
     raw = {
         "schema_version": 1, "name": name, "server": server,
         "template": template, "runtime": runtime,
         "http": {"api_domain": api_domain, "hostnames": list(hostnames or []), "www_redirect": www_redirect,
                  "frontend_origins": origins, "container_port": container_port, "readiness_path": readiness_path},
         "resources": {"memory_mb": memory_mb},
-        "deploy": {"readiness_timeout_seconds": 90, "retain_successful_releases": 2},
+        "deploy": deploy,
     }
+    if storage_path is not None:
+        raw["storage"] = {"container_path": storage_path}
     if image_repository is not None:
         raw["github"] = {"repository": image_repository, "deployment_branch": DEPLOYMENT_BRANCH}
     config = validate_manifest(raw)
@@ -116,6 +126,14 @@ def create_manifest(directory: Path, name: str, server: str, api_domain: str,
     origin_list = ", ".join(quote(origin) for origin in config["http"]["frontend_origins"])
     # `www_redirect` is expanded by validation, so the file records the aliases it produces and no second rule.
     hostname_list = ", ".join(quote(host) for host in config["http"].get("hostnames") or [])
+    deploy_lines = (
+        f'[deploy]\nreadiness_timeout_seconds = {config["deploy"]["readiness_timeout_seconds"]}\n'
+        'retain_successful_releases = 2\n'
+        + (f'shutdown_timeout_seconds = {config["deploy"]["shutdown_timeout_seconds"]}\n'
+           if shutdown_timeout_seconds is not None else "")
+        + (f'shutdown_timeout_action = {quote(config["deploy"]["shutdown_timeout_action"])}\n'
+           if shutdown_timeout_action is not None else "")
+    )
     content = (
         f'schema_version = 1\nname = {quote(config["name"])}\n'
         f'server = {quote(config["server"])}\ntemplate = {quote(config["template"])}\n'
@@ -125,8 +143,10 @@ def create_manifest(directory: Path, name: str, server: str, api_domain: str,
         f'frontend_origins = [{origin_list}]\ncontainer_port = {config["http"]["container_port"]}\n'
         f'readiness_path = {quote(config["http"]["readiness_path"])}\n\n'
         f'[resources]\nmemory_mb = {config["resources"]["memory_mb"]}\n\n'
-        '[deploy]\nreadiness_timeout_seconds = 90\nretain_successful_releases = 2\n'
+        + deploy_lines
     )
+    if "storage" in config:
+        content += f'\n[storage]\ncontainer_path = {quote(config["storage"]["container_path"])}\n'
     if "github" in config:  # the same table `shiplord github setup` writes, so provision needs no extra flags
         content += (f'\n[github]\nrepository = {quote(config["github"]["repository"])}\n'
                     f'deployment_branch = {quote(config["github"]["deployment_branch"])}\n')
@@ -183,8 +203,10 @@ def configure_application(directory: Path, given: dict, *, interactive: bool,
     create_manifest(directory, answers["name"], answers["server"], answers["api_domain"], answers["origins"],
                     answers["runtime"], answers["template"], hostnames=answers["hostnames"],
                     www_redirect=answers["www_redirect"],
-                    **{key: answers[key] for key in ("container_port", "readiness_path", "memory_mb")
-                       if answers[key] is not None},
+                    **{key: answers[key] for key in ("container_port", "readiness_path", "memory_mb",
+                                                     "storage_path", "readiness_timeout_seconds",
+                                                     "shutdown_timeout_seconds", "shutdown_timeout_action")
+                       if answers.get(key) is not None},
                     image_repository=answers.get("image_repository"))
     return answers
 

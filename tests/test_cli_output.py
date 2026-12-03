@@ -272,7 +272,8 @@ class CommandOutputTests(unittest.TestCase):
             Case("configure", self.configure_case,
                 {"ok": True, "name": "orders", "server": "production", "api_domain": "api.example.com",
                  "frontend_origins": [], "runtime": "docker", "template": "google-adk",
-                 "container_port": 8080, "readiness_path": "/ready", "memory_mb": 512, "registered": False},
+                 "container_port": 8080, "readiness_path": "/ready", "memory_mb": 512,
+                 "readiness_timeout_seconds": 90, "registered": False},
                 ("Outcome: ship.toml created", "The server alias has not been checked.")),
             Case("setup", lambda as_json: self.invoke(
                 ["setup", "--server", "production", "--api-domain", "api.example.com", "--no-frontend",
