@@ -703,6 +703,26 @@ def _list_owner_registries(layout: Layout) -> list[dict[str, str]]:
     return entries
 
 
+def matching_owner_registry(layout: Layout, image_repository: object) -> dict[str, str] | None:
+    """Return non-secret owner-scoped registry metadata matching ``image_repository``, if configured."""
+    if not isinstance(image_repository, str):
+        return None
+    try:
+        host, owner = registries.repository_owner(image_repository)
+    except registries.RegistryPolicyError:
+        return None
+    root = layout.owner_registry_logins
+    host_dir = root / host
+    owner_dir = host_dir / owner
+    if any(p.is_symlink() for p in (root, host_dir, owner_dir)) or not owner_dir.is_dir():
+        return None
+    auths = _registry_auths(owner_dir / REGISTRY_CONFIG)
+    for key, entry in sorted(auths.items()):
+        if registries.host_for_key(key) == host:
+            return {"registry": host, "owner": owner, "username": _registry_username(entry)}
+    return None
+
+
 def manage_owner_registry(layout: Layout, operation: str, *, registry: str | None = None,
                           owner: str | None = None, username: str | None = None,
                           token: str | None = None) -> dict:

@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
-from shiplord import __version__, cli, output
+from shiplord import __version__, cli, commands, output
 from shiplord.workflow import PINS
 
 IMAGE = "ghcr.io/example/orders@sha256:" + "a" * 64
@@ -209,18 +209,27 @@ class CommandOutputTests(unittest.TestCase):
             Case("doctor --local", lambda as_json: self.invoke(
                 ["doctor", "--local"], as_json,
                 patches=[("shiplord.cli._client_details", {"return_value": dict(CLIENT)}),
-                         ("shiplord.cli.shutil.which", {"side_effect": lambda name: f"/usr/bin/{name}"})]),
+                         ("shiplord.cli.shutil.which", {"side_effect": lambda name: f"/usr/bin/{name}"}),
+                         ("shiplord.cli._docker_buildx_available", {"return_value": True}),
+                         ("shiplord.cli._docker_config_registries", {"return_value": ["ghcr.io"]})]),
                 {"ok": True, "scope": "local prerequisites only; server readiness was not checked",
-                 "checks": {"ssh": True, "git": True, "gh": True}, "client": CLIENT},
+                 "checks": {"ssh": True, "git": True, "gh": True, "docker": True, "docker_buildx": True,
+                            "docker_registries": ["ghcr.io"]}, "client": CLIENT},
                 ("Target: local machine", "Outcome: ready", "ssh: available")),
             Case("doctor --server", lambda as_json: self.invoke(
                 ["doctor", "--server", "production"], as_json,
                 patches=[("shiplord.cli.load_server", {"return_value": "admin@example.com"}),
-                         ("shiplord.cli.probe_capabilities", {"return_value": {"helper_version": "0.2.0"}}),
+                         ("shiplord.cli.probe_capabilities",
+                          {"return_value": {"helper_version": "0.2.0", "actions": ["capabilities"]}}),
+                         ("shiplord.cli._probe_admin_noninteractive", {"return_value": False}),
                          ("shiplord.cli._client_details", {"return_value": dict(CLIENT)})]),
                 {"ok": True,
                  "scope": "protocol capabilities only; server readiness and deployment access were not checked",
-                 "helper_version": "0.2.0", "client": CLIENT},
+                 "helper_version": "0.2.0",
+                 "helper_upgrade_recommended": commands.helper_upgrade_recommended("0.2.0"),
+                 "capabilities": ["capabilities"],
+                 "admin_noninteractive": False,
+                 "client": CLIENT},
                 ("Target: server production", "Outcome: protocol reachable", "Server helper: 0.2.0")),
             Case("doctor --server --deep", lambda as_json: self.invoke(
                 ["doctor", "--server", "production", "--deep"], as_json,
