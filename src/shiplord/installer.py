@@ -68,6 +68,10 @@ Match Group {group}
 """
 SSHD = "/usr/sbin/sshd"
 SYSTEMCTL = "/usr/bin/systemctl"
+VISUDO = "/usr/sbin/visudo"
+ADMIN_USER_PATTERN = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
+ADMIN_SUDOERS_HEADER = "# Managed by Shiplord. Scoped passwordless sudo for shiplord-admin.\n"
+ADMIN_SUDOERS_RULE = '{user} ALL=(root) NOPASSWD: NOSETENV: {admin} ""\n'
 BOOT_UNIT = "shiplord-boot-recovery.service"
 # One boot-time recovery for the whole host: it exits as soon as it has looked at every application, so no service
 # runs between boots. Wants=, not Requires=: a host whose Docker or Caddy failed must still boot, and the unit
@@ -657,8 +661,94 @@ def _caddy_preflight(caddy: CaddyCommands) -> None:
             f"Caddy rejected a minimal configuration ({error.kind}): check the Caddy installation") from None
 
 
+def admin_sudoers_text(layout: Layout, user: str) -> bytes:
+    """The exact scoped sudoers drop-in for ``shiplord-admin`` (zero arguments, no environment override)."""
+    return (ADMIN_SUDOERS_HEADER + ADMIN_SUDOERS_RULE.format(user=user, admin=layout.admin)).encode()
+
+
+def parse_managed_admin_sudoers(data: bytes, layout: Layout) -> str | None:
+    """Return the administrator username when ``data`` is the exact managed admin sudoers rule, else None."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith(ADMIN_SUDOERS_HEADER):
+        return None
+    rest = text[len(ADMIN_SUDOERS_HEADER):]
+    pattern = re.compile(r'([a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: NOSETENV: '
+                         + re.escape(str(layout.admin)) + r' ""\n\Z')
+    match = pattern.fullmatch(rest)
+    if match is None or match.group(1) == "root":
+        return None
+    return match.group(1)
+
+
+def _resolve_admin_user(system: System, *, admin_user: str | None = None,
+                        environ: dict[str, str] | None = None) -> str:
+    """Validate the administrator account before installing scoped passwordless sudo for ``shiplord-admin``."""
+    uid_text: str | None = None
+    if admin_user is None:
+        env = os.environ if environ is None else environ
+        user = env.get("SUDO_USER", "")
+        uid_text = env.get("SUDO_UID", "")
+        if not user or not re.fullmatch(r"[1-9][0-9]{0,9}", uid_text):
+            raise BootstrapError("--allow-agent-admin requires running bootstrap through sudo as a non-root "
+                                 "administrator")
+    else:
+        user = admin_user
+    if not isinstance(user, str) or user == "root" or not ADMIN_USER_PATTERN.fullmatch(user):
+        raise BootstrapError("invalid administrator account for --allow-agent-admin")
+    result = _account_database(system, "passwd", user)
+    if result.code != 0:
+        raise BootstrapError("administrator account was not found")
+    fields = _untruncated(result).strip().split(":")
+    if (len(fields) != 7 or fields[0] != user or not fields[2].isdigit() or int(fields[2]) < 1
+            or (uid_text is not None and fields[2] != uid_text)):
+        raise BootstrapError("invalid administrator account for --allow-agent-admin")
+    if fields[4].startswith(DEPLOY_MARKER + "-") or user in (_group_members(system, DEPLOY_GROUP) or set()):
+        raise BootstrapError("deployment accounts cannot be granted admin sudo")
+    return user
+
+
+def _install_admin_sudoers(layout: Layout, system: System, admin_user: str) -> bool:
+    """Install a visudo-validated 0440 sudoers drop-in granting only zero-arg ``shiplord-admin``."""
+    target = layout.admin_sudoers
+    desired = admin_sudoers_text(layout, admin_user)
+    if target.is_symlink():
+        raise BootstrapError("the admin sudoers path is a symbolic link")
+    if (target.exists() and target.read_bytes() == desired and stat.S_IMODE(target.stat().st_mode) == 0o440
+            and (os.geteuid() != 0 or target.stat().st_uid == 0)):
+        return False
+    if layout.prefix != Path("/"):
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+    # A name containing a dot is ignored by sudo while being staged and validated.
+    temporary = target.with_name(f"shiplord.admin.{secrets.token_hex(6)}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o440)
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(desired)
+            file.flush()
+            os.fchmod(file.fileno(), 0o440)
+            _chown_root(file.fileno())
+            os.fsync(file.fileno())
+        try:
+            checked = system.run([VISUDO, "-cf", str(temporary)])
+        except CommandError:
+            raise BootstrapError("could not run visudo to validate the admin sudo policy") from None
+        if checked.code != 0:
+            raise BootstrapError("sudo rejected the generated admin policy")
+        os.replace(temporary, target)
+        _sync_directory(target.parent)
+    except OSError:
+        raise BootstrapError("could not install the admin sudo policy") from None
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
+
+
 def bootstrap(layout: Layout, source: Path, system: System, caddy: CaddyCommands, *,
-              lock_timeout: float = 20) -> dict:
+              lock_timeout: float = 20, allow_agent_admin: bool = False,
+              admin_user: str | None = None, environ: dict[str, str] | None = None) -> dict:
     """Install or update the host, refusing an unsupported operating system first.
 
     Safe to repeat; returns which steps changed something.
@@ -670,6 +760,8 @@ def bootstrap(layout: Layout, source: Path, system: System, caddy: CaddyCommands
         raise BootstrapError(supported["message"])
     _caddy_preflight(caddy)
     unit, socket = _sshd_preflight(layout, system)
+    resolved_admin = (_resolve_admin_user(system, admin_user=admin_user, environ=environ)
+                      if allow_agent_admin else None)
     changed: dict[str, bool] = {}
     for directory, mode in ((layout.path("/etc/shiplord"), 0o755), (layout.registrations, 0o700),
                             (layout.environments, 0o700), (layout.authorized_keys, 0o755),
@@ -698,6 +790,8 @@ def bootstrap(layout: Layout, source: Path, system: System, caddy: CaddyCommands
             changed["boot_recovery"] = _install_boot_unit(layout, system)
             changed["sshd_group"] = _ensure_deployment_group(system)
             changed["sshd"] = _install_sshd(layout, system, unit, socket)
+            if resolved_admin is not None:
+                changed["admin_sudoers"] = _install_admin_sudoers(layout, system, resolved_admin)
             collected, warnings = _collect_old_versions(layout)
     finally:
         os.close(descriptor)
@@ -721,13 +815,34 @@ def _collect_old_versions(layout: Layout) -> tuple[list[str], list[str]]:
 
 def main() -> None:
     """Entry point for ``sudo python3 -I -S -c`` from an unpacked client upload: one frame out."""
+    import io
     import sys
 
-    from .framing import write_frame
+    from .framing import read_frame, write_frame
+    from .protocol import ProtocolError
     from .routing import SubprocessCaddy
     from .system import HostSystem
+    allow_agent_admin = False
+    raw = sys.stdin.buffer.read()
+    if raw:
+        try:
+            stream = io.BytesIO(raw)
+            options = read_frame(stream)
+            if stream.read(1):
+                raise ProtocolError("trailing input")
+        except ProtocolError:
+            write_frame(sys.stdout.buffer, {"status": "error", "message": "invalid bootstrap options"})
+            sys.stdout.buffer.flush()
+            raise SystemExit(2)
+        if (not isinstance(options, dict) or set(options) - {"allow_agent_admin"}
+                or not isinstance(options.get("allow_agent_admin", False), bool)):
+            write_frame(sys.stdout.buffer, {"status": "error", "message": "invalid bootstrap options"})
+            sys.stdout.buffer.flush()
+            raise SystemExit(2)
+        allow_agent_admin = options.get("allow_agent_admin", False)
     try:
-        result = bootstrap(Layout(), Path(__file__).resolve().parent, HostSystem(), SubprocessCaddy())
+        result = bootstrap(Layout(), Path(__file__).resolve().parent, HostSystem(), SubprocessCaddy(),
+                           allow_agent_admin=allow_agent_admin)
         response, code = {"status": "ok", "result": result}, 0
     except BootstrapError as error:
         response, code = {"status": "error", "message": str(error)}, 1

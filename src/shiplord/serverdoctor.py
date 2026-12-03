@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from http.client import HTTPException
 from pathlib import Path
 
 from .environment import EnvironmentError_, load_environment_file
-from .installer import DEPLOY_GROUP, SSHD_DROPIN, sshd_dropin_included, sshd_units
+from .installer import (DEPLOY_GROUP, SSHD_DROPIN, VISUDO, parse_managed_admin_sudoers, sshd_dropin_included,
+                        sshd_units)
 from .layout import Layout
 from .native import NativeRuntime
 from .osbaseline import OS_RELEASE, check_os
@@ -159,6 +161,26 @@ def _sshd_check(layout: Layout, system: System, user: str | None) -> dict:
                   confined_to_deployment_accounts=isolated)
 
 
+def _admin_sudoers_check(layout: Layout, system: System) -> dict:
+    """Verify the optional scoped passwordless sudoers drop-in for ``shiplord-admin``."""
+    path = layout.admin_sudoers
+    if not os.path.lexists(path):
+        return {"ok": True, "installed": False}
+    try:
+        info = os.lstat(path)
+        regular = stat.S_ISREG(info.st_mode)
+        mode_ok = regular and stat.S_IMODE(info.st_mode) == 0o440
+        owner_ok = os.geteuid() != 0 or info.st_uid == 0
+        user = parse_managed_admin_sudoers(path.read_bytes(), layout) if regular else None
+    except OSError:
+        mode_ok, owner_ok, user = False, False, None
+    visudo_ok = bool(user) and _run(system, [VISUDO, "-cf", str(path)])[0]
+    valid = mode_ok and owner_ok and user is not None and visudo_ok
+    return _check(valid,
+                  next_step="run `shiplord server bootstrap <alias> --allow-agent-admin` to repair the admin sudo policy",
+                  installed=True, valid=valid, user=user)
+
+
 # --- applications ---------------------------------------------------------
 
 def _route_state(layout: Layout, lock: HostLock, registration: dict) -> str:
@@ -307,6 +329,7 @@ def server_doctor(layout: Layout, system: System, lock: HostLock) -> dict:
                              admin_api=_admin_api_reachable())  # informational: deploys cannot verify routing without it
     user = next((registration["deployment_user"] for registration in registrations), None)
     checks["sshd"] = _sshd_check(layout, system, user)
+    checks["admin_sudoers"] = _admin_sudoers_check(layout, system)
     available, version = _run(system, ["/usr/bin/docker", "info", "--format", "{{.ServerVersion}}"])
     required = any(registration["runtime"] == "docker" for registration in registrations)
     checks["docker"] = _check(available or not required,

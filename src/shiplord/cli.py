@@ -555,11 +555,16 @@ def _execute(action: Callable[[], tuple[int, dict]], json_output: bool,
 
 
 @server_app.command("bootstrap", rich_help_panel="Setup")
-def server_bootstrap(alias: str, json_output: bool = typer.Option(False, "--json")) -> None:
+def server_bootstrap(alias: str,
+                     allow_agent_admin: bool = typer.Option(
+                         False, "--allow-agent-admin",
+                         help="Install a scoped passwordless sudoers rule for shiplord-admin only."),
+                     json_output: bool = typer.Option(False, "--json")) -> None:
     """Install or update the helper on a registered server (asks for the sudo password if needed)."""
     try:
         result = bootstrap_server(load_server(alias), Path(__file__).resolve().parent,
-                                  prompt=_interactive_admin_prompt(json_output))
+                                  prompt=_interactive_admin_prompt(json_output),
+                                  allow_agent_admin=allow_agent_admin)
     except (ClientError, ServerError, ManifestError) as error:
         _fail(_recovery_hint(str(error)), getattr(error, "code", 3), json_output,
               **({"error_code": error.error_code} if isinstance(error, ClientError) and error.error_code else {}))
@@ -581,6 +586,8 @@ def _render_uninstall(result: dict) -> None:
         lines.append("the managed Caddy placeholder route")
     if removed.get("sshd"):
         lines.append("the sshd drop-in")
+    if removed.get("admin_sudoers"):
+        lines.append("the admin sudoers policy")
     if removed.get("boot_recovery"):
         lines.append("the boot recovery unit")
     if removed.get("wrappers"):

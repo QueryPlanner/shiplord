@@ -67,11 +67,16 @@ def _cpus(value: object) -> float:
     return cpus
 
 
+RESERVED_APP_NAMES = frozenset({"admin"})
+
+
 def validate_app_name(value: object) -> str:
     """Validate an application name before using it as a path component."""
     name = _string(value, "name")
     if len(name) > 48 or not _NAME.fullmatch(name):
         raise ManifestError("name must be a lowercase application name")
+    if name in RESERVED_APP_NAMES:
+        raise ManifestError(f"name '{name}' is reserved by Shiplord")
     return name
 
 
