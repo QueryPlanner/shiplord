@@ -84,7 +84,7 @@ class Deployer:
                 registration.get("hostnames") or []):
             raise StateError("the additional hostnames differ from the registration; changing them needs an "
                              "administrator")
-        if candidate["artifact"]["kind"] == "docker":
+        if candidate["artifact"]["kind"] == "docker" and candidate["artifact"].get("source") != "archive":
             if candidate["artifact"]["image"].split("@", 1)[0] != registration["image_repository"]:
                 raise StateError("the image repository is not the one registered for this application")
         return candidate
@@ -471,7 +471,8 @@ class Deployer:
             # A native release owns a directory named for its release ID: the same binary under another commit is a
             # separate directory, so the artifact comparison would leave it behind.
             return any(other is not None and release_id(other) == release_id(release) for other in retained)
-        return any(other is not None and other["artifact"] == release["artifact"] for other in retained)
+        return any(other is not None and other["artifact"].get("image") == release["artifact"].get("image")
+                   for other in retained)
 
     def _journal_present(self) -> bool:
         """Whether a journal record may reference the candidate; an unreadable journal counts as present."""

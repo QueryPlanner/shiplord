@@ -99,7 +99,7 @@ class SudoIntegrationTests(unittest.TestCase):
                          ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover",
                           "backup", "restore", "env_keys", "registry_status", "keys_list", "docker_storage_v1",
                           "docker_shutdown_v1", "docker_generic_v1", "recover_force_stop_v1", "runtime_knobs_v1",
-                          "app_metadata_v1"])
+                          "app_metadata_v1", "docker_direct_v1"])
                 denied = self.sudo(user, other)
                 self.assertEqual(denied.returncode, 3)
                 self.assertEqual(self.parse(denied)["error"], "access_denied")

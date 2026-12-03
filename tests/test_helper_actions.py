@@ -115,7 +115,7 @@ class ReadOnlyActionTests(HelperTestCase):
     def test_capabilities_advertise_every_supported_action_without_touching_the_host(self):
         response, code = self.call("capabilities")
         self.assertEqual((code, response["status"]), (0, "ok"))
-        self.assertEqual(response["actions"], ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup", "restore", "env_keys", "registry_status", "keys_list", "docker_storage_v1", "docker_shutdown_v1", "docker_generic_v1", "recover_force_stop_v1", "runtime_knobs_v1", "app_metadata_v1"])
+        self.assertEqual(response["actions"], ["capabilities", "plan", "deploy", "status", "logs", "rollback", "restart", "recover", "backup", "restore", "env_keys", "registry_status", "keys_list", "docker_storage_v1", "docker_shutdown_v1", "docker_generic_v1", "recover_force_stop_v1", "runtime_knobs_v1", "app_metadata_v1", "docker_direct_v1"])
         self.assertEqual(self.factory_calls, 0)
 
     def test_malformed_arguments_are_rejected_before_any_host_state_is_opened(self):
@@ -762,6 +762,51 @@ class ServeTests(HelperTestCase):
         response = read_frame(io.BytesIO(raw_bytes))
         self.assertEqual((code, response["error"]), (1, "failed"))
         self.assertNotIn(self.temp.name.encode(), raw_bytes)
+
+    def test_direct_docker_archive_upload_stages_archive_and_refuses_bad_payloads(self):
+        import hashlib
+        from tests.test_payload import make_docker_archive
+
+        archive_path = Path(self.temp.name) / "direct.tar.gz"
+        data, image_id = make_docker_archive(archive_path, compress=True)
+        sha = hashlib.sha256(data).hexdigest()
+        artifact = {"kind": "docker", "source": "archive", "image": image_id, "sha256": sha, "size": len(data)}
+        req = self.envelope("deploy", "direct-1", "a" * 40,
+                            sequence=1000, artifact=artifact, configuration=configuration())
+        encoded, output = io.BytesIO(), io.BytesIO()
+        write_frame(encoded, req)
+        encoded.write(data)
+        with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+            code = serve(io.BytesIO(encoded.getvalue()), output, lambda: self.services)
+        resp = read_frame(io.BytesIO(output.getvalue()))
+        self.assertEqual((code, resp["status"]), (0, "accepted"), resp)
+        staged = self.services.layout.app_state / "orders" / "staging" / f"{sha}.tar"
+        self.assertEqual(staged.read_bytes(), data)
+
+        # Repeated request ID discards payload and returns existing job.
+        encoded2, output2 = io.BytesIO(), io.BytesIO()
+        write_frame(encoded2, req)
+        encoded2.write(data)
+        with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+            code2 = serve(io.BytesIO(encoded2.getvalue()), output2, lambda: self.services)
+        self.assertEqual((code2, read_frame(io.BytesIO(output2.getvalue()))["status"]), (0, "accepted"))
+
+        # Bad size and bad checksum fail with exit 2 and leave no job behind.
+        bad_size = self.envelope("deploy", "direct-bad-size", "a" * 40,
+                                 sequence=1001, artifact={**artifact, "size": 0}, configuration=configuration())
+        eb, ob = io.BytesIO(), io.BytesIO()
+        write_frame(eb, bad_size)
+        with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+            self.assertEqual(serve(io.BytesIO(eb.getvalue()), ob, lambda: self.services), 2)
+
+        bad_sha = self.envelope("deploy", "direct-bad-sha", "a" * 40,
+                                sequence=1002, artifact={**artifact, "sha256": "0" * 64}, configuration=configuration())
+        es, os_ = io.BytesIO(), io.BytesIO()
+        write_frame(es, bad_sha)
+        es.write(data)
+        with patch("shiplord.privileged_host.authorize_application", return_value=self.registration):
+            self.assertEqual(serve(io.BytesIO(es.getvalue()), os_, lambda: self.services), 2)
+        self.assertEqual(read_frame(io.BytesIO(os_.getvalue()))["error"], "invalid_payload")
 
 
 if __name__ == "__main__":

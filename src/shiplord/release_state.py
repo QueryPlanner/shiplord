@@ -55,12 +55,20 @@ def _release(value: object, app: str) -> dict:
         raise StateError("invalid release record")
     kind = artifact.get("kind")
     if kind == "docker":
-        if set(artifact) != {"kind", "image"} or not isinstance(artifact["image"], str):
+        if set(artifact) == {"kind", "image"} and isinstance(artifact["image"], str):
+            try:
+                artifact = {"kind": "docker", "image": registries.validate_pinned(artifact["image"])}
+            except registries.RegistryPolicyError:
+                raise StateError("invalid Docker artifact") from None
+        elif (set(artifact) == {"kind", "image", "source", "sha256", "size"}
+              and artifact["source"] == "archive"
+              and isinstance(artifact["image"], str)
+              and re.fullmatch(r"sha256:[0-9a-f]{64}\Z", artifact["image"])
+              and isinstance(artifact["sha256"], str) and _DIGEST.fullmatch(artifact["sha256"])
+              and type(artifact["size"]) is int and 1 <= artifact["size"] <= 1024 * 1024 * 1024):
+            artifact = dict(artifact)
+        else:
             raise StateError("invalid Docker artifact")
-        try:
-            artifact = {"kind": "docker", "image": registries.validate_pinned(artifact["image"])}
-        except registries.RegistryPolicyError:
-            raise StateError("invalid Docker artifact") from None
     elif kind == "native":
         if (set(artifact) != {"kind", "sha256", "size", "architecture"}
                 or not isinstance(artifact["sha256"], str) or not _DIGEST.fullmatch(artifact["sha256"])
