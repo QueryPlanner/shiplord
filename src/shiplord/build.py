@@ -20,6 +20,7 @@ PLATFORMS = ("linux/amd64", "linux/arm64")
 REVISION_LABEL = "org.opencontainers.image.revision"
 BUILD_TIMEOUT_SECONDS = 3600
 GIT_TIMEOUT_SECONDS = 30
+MAX_DIRTY_PATHS = 20
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
@@ -30,9 +31,28 @@ GitRunner = Callable[[list[str], Path], subprocess.CompletedProcess]
 class BuildError(Exception):
     """The local build cannot proceed; ``code`` is the CLI exit status (1 failed, 2 input, 3 prerequisite)."""
 
-    def __init__(self, message: str, code: int = 2):
+    def __init__(self, message: str, code: int = 2, *, details: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.details = dict(details) if details else {}
+
+
+def _parse_porcelain_status(text: str) -> tuple[list[str], list[str]]:
+    """Split ``git status --porcelain`` output into sorted ``(tracked, untracked)`` relative paths."""
+    tracked: set[str] = set()
+    untracked: set[str] = set()
+    for line in text.splitlines():
+        if len(line) < 4:
+            continue
+        status = line[:2]
+        path = line[3:]
+        if status[0] in ("R", "C") and " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if status == "??":
+            untracked.add(path)
+        else:
+            tracked.add(path)
+    return sorted(tracked), sorted(untracked)
 
 
 def validate_tag(tag: str) -> str:
@@ -98,7 +118,7 @@ class Builder:
         return {"repository": repository, "tag": tag, "platform": platform, "revision": commit,
                 "context": str(context or self.directory)}
 
-    def require_clean_tree(self) -> None:
+    def require_clean_tree(self, *, allow_untracked: bool = False) -> None:
         """Refuse to build from a checkout that does not match the commit about to be deployed."""
         try:
             result = self.git(["git", "status", "--porcelain", "--untracked-files=normal"], self.directory)
@@ -109,9 +129,14 @@ class Builder:
         if result.returncode != 0:
             raise BuildError("could not read the working tree; run `shiplord release` inside the application's "
                              "Git repository", 3)
-        if result.stdout.strip():
-            raise BuildError("the working tree has uncommitted changes; commit or stash them so the image matches "
-                             "the commit", 2)
+        tracked, untracked = _parse_porcelain_status(result.stdout)
+        offending = tracked if allow_untracked else sorted(set(tracked) | set(untracked))
+        if offending:
+            bounded = offending[:MAX_DIRTY_PATHS]
+            sample = ", ".join(bounded[:5]) + (f" (+{len(offending) - 5} more)" if len(offending) > 5 else "")
+            raise BuildError(
+                f"the working tree has uncommitted changes ({sample}); commit or stash them so the image matches "
+                "the commit", 2, details={"dirty_paths": bounded, "dirty_count": len(offending)})
 
     def build_and_push(self, prepared: dict) -> dict:
         """Build and push, then return the immutable image reference read from buildx's metadata."""
