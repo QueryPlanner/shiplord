@@ -79,6 +79,23 @@ def validate_username(value: object) -> str:
     return value
 
 
+def validate_owner(value: object) -> str:
+    """Validate and normalize a registry owner/namespace segment (lowercase, single safe path component)."""
+    if not isinstance(value, str) or not value or value != value.strip() or len(value) > 100:
+        raise RegistryPolicyError("the owner must be a single lowercase registry namespace name")
+    normalized = value.lower()
+    if normalized in {".", ".."} or not _COMPONENT_RE.fullmatch(normalized):
+        raise RegistryPolicyError("the owner must be a single lowercase registry namespace name")
+    return normalized
+
+
+def repository_owner(repository: str) -> tuple[str, str]:
+    """Return ``(registry_host, owner)`` for a validated image repository."""
+    canonical = validate_repository(repository)
+    parts = canonical.split("/")
+    return parts[0], parts[1]
+
+
 def validate_login(host: object, username: object, token: object) -> str:
     """Check a username/token pair for a supported registry; returns the registry host."""
     host = validate_host(host)

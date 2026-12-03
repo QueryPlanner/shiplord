@@ -1533,6 +1533,74 @@ class CLIInventoryTests(ServerConfigMixin):
             self.assertEqual(res_klist.exit_code, 0, res_klist.output)
             self.assertEqual(json.loads(res_klist.stdout)["keys"][0]["label"], "laptop")
 
+    def test_server_registry_cli_login_status_logout_and_local_validation(self):
+        def _frame(message: dict) -> bytes:
+            buf = io.BytesIO()
+            write_frame(buf, message)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config"
+            self.write_servers(config, ("prod", "admin@prod.example.com"))
+            token_file = root / "tok.txt"
+            token_file.write_text("ghp_owner_secret_token\n")
+
+            seen: list[dict] = []
+
+            def fake_runner(command: list[str], payload: bytes, timeout: float):
+                req = read_frame(io.BytesIO(payload))
+                seen.append(req)
+                op = req["arguments"]["operation"]
+                regs = [] if op == "logout" else [{"registry": "ghcr.io", "owner": "queryplanner", "username": "bot"}]
+                return _frame({"status": "ok", "request_id": req["request_id"], "result": {"registries": regs}}), b"", 0
+
+            real_admin = cli.AdminClient
+            with patch("shiplord.cli.AdminClient", side_effect=lambda t, prompt=None: real_admin(t, prompt=prompt, runner=fake_runner)):
+                # Validation failures happen BEFORE SSH.
+                bad_src = CliRunner().invoke(cli.app, ["server", "registry", "login", "prod",
+                                                       "--owner", "QueryPlanner", "--username", "bot"],
+                                             env=self.env(config))
+                self.assertEqual(bad_src.exit_code, 2)
+                bad_file = CliRunner().invoke(cli.app, ["server", "registry", "login", "prod",
+                                                        "--owner", "QueryPlanner", "--username", "bot",
+                                                        "--token-file", str(root / "missing")],
+                                              env=self.env(config))
+                self.assertEqual(bad_file.exit_code, 2)
+                bad_owner = CliRunner().invoke(cli.app, ["server", "registry", "login", "prod",
+                                                         "--owner", "../bad", "--username", "bot",
+                                                         "--token-file", str(token_file)],
+                                               env=self.env(config))
+                self.assertEqual(bad_owner.exit_code, 2)
+                bad_logout = CliRunner().invoke(cli.app, ["server", "registry", "logout", "prod", "--owner", "../bad"],
+                                                env=self.env(config))
+                self.assertEqual(bad_logout.exit_code, 2)
+                self.assertEqual(seen, [])
+
+                # Login (token-file + human output), status (--json), logout (--json).
+                res_in = CliRunner().invoke(cli.app, ["server", "registry", "login", "prod",
+                                                      "--owner", "QueryPlanner", "--username", "bot",
+                                                      "--token-file", str(token_file)],
+                                            env=self.env(config))
+                self.assertEqual(res_in.exit_code, 0, res_in.output)
+                self.assertIn("ghcr.io/queryplanner: bot", res_in.stdout)
+                self.assertNotIn("ghp_owner_secret_token", res_in.output)
+
+                res_st = CliRunner().invoke(cli.app, ["server", "registry", "status", "prod", "--json"],
+                                            env=self.env(config))
+                self.assertEqual(res_st.exit_code, 0, res_st.output)
+                self.assertEqual(json.loads(res_st.stdout)["registries"],
+                                 [{"registry": "ghcr.io", "owner": "queryplanner", "username": "bot"}])
+
+                res_out = CliRunner().invoke(cli.app, ["server", "registry", "logout", "prod",
+                                                       "--owner", "QueryPlanner", "--json"],
+                                             env=self.env(config))
+                self.assertEqual(res_out.exit_code, 0, res_out.output)
+                self.assertEqual(json.loads(res_out.stdout)["registries"], [])
+                self.assertEqual([r["action"] for r in seen], ["server_registry"] * 3)
+                with self.assertRaises(CommandError):
+                    cli.commands.server_registry_other(None, "logout", registry="ghcr.io", owner="../bad")
+
     def test_deployment_displays_release_and_warnings(self):
         result = {"ok": True, "status": "succeeded", "release": {"commit": "abc", "artifact": "image:tag"},
                   "probes": {"warning": "routing unverified"}, "warnings": ["cleanup failed"]}

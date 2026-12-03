@@ -622,6 +622,96 @@ def manage_registry(layout: Layout, application_id: str, operation: str, *, regi
     return summary()
 
 
+def _prune_empty_dir(path: Path) -> None:
+    try:
+        if not path.is_symlink():
+            path.rmdir()
+    except OSError:
+        pass
+
+
+def _ensure_private_tree(root: Path, *parts: str) -> Path:
+    current = root
+    for segment in ("", *parts):
+        if segment:
+            current = current / segment
+        if current.is_symlink():
+            raise ProvisionError("the registry login directory is a symbolic link")
+        try:
+            current.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(current, 0o700)
+            if os.geteuid() == 0:
+                os.chown(current, 0, 0)
+        except OSError:
+            raise ProvisionError("could not prepare the registry login directory") from None
+    return current
+
+
+def _list_owner_registries(layout: Layout) -> list[dict[str, str]]:
+    """Return sorted ``{registry, owner, username}`` entries across owner-scoped logins; never tokens."""
+    root = layout.owner_registry_logins
+    if root.is_symlink():
+        raise ProvisionError("the owner registry login directory is a symbolic link")
+    if not root.exists():
+        return []
+    entries: list[dict[str, str]] = []
+    for host in sorted(registries.HOSTS):
+        host_dir = root / host
+        if host_dir.is_symlink():
+            raise ProvisionError("the owner registry login directory is a symbolic link")
+        if not host_dir.is_dir():
+            continue
+        try:
+            owners = sorted(os.listdir(host_dir))
+        except OSError:
+            raise ProvisionError("could not read the owner registry login directory") from None
+        for owner in owners:
+            try:
+                normalized = registries.validate_owner(owner)
+            except registries.RegistryPolicyError:
+                continue
+            if normalized != owner:
+                continue
+            owner_dir = host_dir / owner
+            if owner_dir.is_symlink() or not owner_dir.is_dir():
+                continue
+            auths = _registry_auths(owner_dir / REGISTRY_CONFIG)
+            for key, entry in sorted(auths.items()):
+                if registries.host_for_key(key) == host:
+                    entries.append({"registry": host, "owner": owner, "username": _registry_username(entry)})
+    return entries
+
+
+def manage_owner_registry(layout: Layout, operation: str, *, registry: str | None = None,
+                          owner: str | None = None, username: str | None = None,
+                          token: str | None = None) -> dict:
+    """Manage owner-scoped default read-only registry logins under ``/etc/shiplord/docker/_owners/<host>/<owner>``."""
+    if operation == "list":
+        return {"registries": _list_owner_registries(layout)}
+    try:
+        host = registries.validate_host(registry)
+        normalized_owner = registries.validate_owner(owner)
+    except registries.RegistryPolicyError as error:
+        raise ProvisionError(str(error)) from None
+    if operation == "logout":
+        directory = layout.owner_registry_logins / host / normalized_owner
+        _remove_registry_config(directory)
+        _prune_empty_dir(directory)
+        _prune_empty_dir(layout.owner_registry_logins / host)
+        _prune_empty_dir(layout.owner_registry_logins)
+        return {"registries": _list_owner_registries(layout)}
+    if operation == "login":
+        try:
+            registries.validate_login(host, username, token)
+        except registries.RegistryPolicyError as error:
+            raise ProvisionError(str(error)) from None
+        directory = _ensure_private_tree(layout.registry_logins, "_owners", host, normalized_owner)
+        auths = {registries.login_key(host): {"auth": base64.b64encode(f"{username}:{token}".encode()).decode()}}
+        _write_registry_config(directory, auths)
+        return {"registries": _list_owner_registries(layout)}
+    raise ProvisionError("unknown registry operation")
+
+
 def _remove_account(system: System, name: str, sleep: Callable[[float], None]) -> None:
     """Delete the account; end what keeps it logged in first (its access is already revoked by now).
 

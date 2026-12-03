@@ -17,7 +17,8 @@ from .layout import Layout
 from .manifest import ManifestError
 from .protocol import ADMIN_ACTIONS, ADMIN_HOSTWIDE_ACTIONS, PROTOCOL_VERSION, ProtocolError, validate_request
 from .serverdoctor import application_inventory, server_doctor
-from .provision import ProvisionError, deprovision, manage_environment, manage_key, manage_registry, provision
+from .provision import (ProvisionError, deprovision, manage_environment, manage_key, manage_owner_registry,
+                        manage_registry, provision)
 from .registry import Registry
 from .retire import make_retirer
 from .release_state import HostLock, StateError
@@ -74,6 +75,11 @@ def handle(request: dict, layout: Layout, system: System, lock: HostLock) -> dic
         if not isinstance(force, bool):
             raise ProtocolError("force must be true or false")
         return uninstall(layout, system, lock, SubprocessCaddy(), force=force)
+    if action == "server_registry":
+        if set(args) - {"operation", "registry", "owner", "username", "token"}:
+            raise ProtocolError("unknown arguments")
+        return manage_owner_registry(layout, args.get("operation"), registry=args.get("registry"),
+                                     owner=args.get("owner"), username=args.get("username"), token=args.get("token"))
     allowed = {"provision": {"runtime", "api_domain", "hostnames", "image_repository", "public_key", "key_label",
                              "max_memory_mb", "update"},
                "keys": {"operation", "label", "public_key"}, "environment": {"operation", "text", "key", "value"},

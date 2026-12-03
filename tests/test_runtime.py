@@ -941,6 +941,53 @@ class StorageMountTests(RuntimeTestCase):
         self.assertTrue(all("-v" not in c and "--volumes" not in c for c in self.docker.sub("rm")))
         self.assertEqual(self.docker.sub("volume rm"), [])
 
+    def test_pull_prefers_per_app_login_then_matching_owner_login_and_refuses_other_owners(self):
+        from shiplord.provision import manage_owner_registry
+
+        reg = {**REGISTRATION, "image_repository": "ghcr.io/example/orders"}
+
+        # 1. No logins -> unauthenticated pull (no --config).
+        self.runtime.pull(reg, release())
+        self.assertNotIn("--config", self.docker.calls[-1])
+
+        # 2. Different owner login -> still unauthenticated (never leaks cross-owner credentials).
+        manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="otherowner",
+                              username="otherbot", token="ghp_other")
+        self.runtime.pull(reg, release())
+        self.assertNotIn("--config", self.docker.calls[-1])
+
+        # 3. Matching owner login (ghcr.io/example) -> uses _owners/ghcr.io/example.
+        manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="example",
+                              username="ownerbot", token="ghp_owner")
+        self.runtime.pull(reg, release())
+        pull_cmd = self.docker.calls[-1]
+        self.assertIn("--config", pull_cmd)
+        self.assertEqual(pull_cmd[pull_cmd.index("--config") + 1],
+                         str(self.layout.owner_registry_logins / "ghcr.io" / "example"))
+
+        # 4. Per-app login takes precedence over owner login.
+        per_app_dir = self.layout.registry_logins / "orders"
+        per_app_dir.mkdir(parents=True, exist_ok=True)
+        (per_app_dir / "config.json").write_text('{"auths":{}}')
+        self.runtime.pull(reg, release())
+        pull_cmd2 = self.docker.calls[-1]
+        self.assertEqual(pull_cmd2[pull_cmd2.index("--config") + 1], str(per_app_dir))
+
+        # 5. Empty per-app dir (no config.json), symlinked config, or invalid image_repository falls back safely.
+        (per_app_dir / "config.json").unlink()
+        self.assertEqual(self.runtime._pull_config_dir(reg),
+                         self.layout.owner_registry_logins / "ghcr.io" / "example")
+        (per_app_dir / "config.json").symlink_to(self.layout.owner_registry_logins / "ghcr.io" / "example" / "config.json")
+        self.assertEqual(self.runtime._pull_config_dir(reg),
+                         self.layout.owner_registry_logins / "ghcr.io" / "example")
+        self.assertIsNone(self.runtime._pull_config_dir({**reg, "image_repository": None}))
+        self.assertIsNone(self.runtime._pull_config_dir({**reg, "image_repository": "bad:tag"}))
+        (per_app_dir / "config.json").unlink()
+        per_app_dir.rmdir()
+        per_app_dir.symlink_to(self.layout.owner_registry_logins / "ghcr.io" / "example")
+        self.assertEqual(self.runtime._pull_config_dir(reg),
+                         self.layout.owner_registry_logins / "ghcr.io" / "example")
+
 
 class VolumeDocker(FakeDocker):
     """A daemon whose first volume inspect describes the volume and whose second reports its mountpoint."""

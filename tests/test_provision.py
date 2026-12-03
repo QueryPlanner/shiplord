@@ -1197,6 +1197,95 @@ class AdminTests(ProvisionTestCase):
         result = subprocess.run([sys.executable, "-m", "shiplord.admin", "payload"], capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 2)
 
+    def test_server_registry_owner_logins_via_admin_and_direct_management(self):
+        from shiplord.provision import manage_owner_registry
+
+        # Empty list initially.
+        resp, code = run(envelope("server_registry", application_id=None, arguments={"operation": "list"}),
+                         self.layout, self.system, {})
+        self.assertEqual((code, resp["result"]), (0, {"registries": []}))
+
+        # Reject unknown args.
+        resp_bad, code_bad = run(envelope("server_registry", application_id=None,
+                                          arguments={"operation": "list", "extra": 1}),
+                                 self.layout, self.system, {})
+        self.assertEqual((code_bad, resp_bad["error"]), (2, "invalid_request"))
+
+        # Login normalizes owner case, stores 0600 config.json under _owners/<host>/<owner>, never returns token.
+        secret = "ghp_owner_pull_secret_42"
+        resp_in, code_in = run(envelope("server_registry", application_id=None,
+                                        arguments={"operation": "login", "registry": "ghcr.io",
+                                                   "owner": "QueryPlanner", "username": "pullbot", "token": secret}),
+                               self.layout, self.system, {})
+        self.assertEqual((code_in, resp_in["status"]), (0, "ok"))
+        self.assertNotIn(secret, json.dumps(resp_in))
+        self.assertEqual(resp_in["result"]["registries"],
+                         [{"registry": "ghcr.io", "owner": "queryplanner", "username": "pullbot"}])
+        cfg = self.layout.owner_registry_logins / "ghcr.io" / "queryplanner" / "config.json"
+        self.assertTrue(cfg.is_file())
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+
+        # Validation failures.
+        for kwargs in (
+            dict(operation="login", registry="quay.io", owner="queryplanner", username="bot", token="tok"),
+            dict(operation="login", registry="ghcr.io", owner="../bad", username="bot", token="tok"),
+            dict(operation="login", registry="ghcr.io", owner="queryplanner", username="bot", token=""),
+            dict(operation="bogus", registry="ghcr.io", owner="queryplanner"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ProvisionError):
+                manage_owner_registry(self.layout, **kwargs)
+
+        # Non-owner stray entries in host dir are skipped; symlinked owner root or host dir is refused.
+        (self.layout.owner_registry_logins / "ghcr.io" / "BAD_UPPER").mkdir()
+        (self.layout.owner_registry_logins / "ghcr.io" / "stray-file").write_text("x")
+        (self.layout.owner_registry_logins / "ghcr.io" / "bad..name").mkdir()
+        self.assertEqual(manage_owner_registry(self.layout, "list")["registries"],
+                         [{"registry": "ghcr.io", "owner": "queryplanner", "username": "pullbot"}])
+        for stray in ("BAD_UPPER", "stray-file", "bad..name"):
+            p = self.layout.owner_registry_logins / "ghcr.io" / stray
+            if p.is_dir():
+                p.rmdir()
+            else:
+                p.unlink()
+
+        # Login a second owner under the same host, then logout one so parent dir pruning hits non-empty OSError.
+        with patch("shiplord.provision.os.geteuid", return_value=0), \
+             patch("shiplord.provision.os.chown"), patch("shiplord.provision.os.fchown"):
+            manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="second",
+                                  username="bot2", token="ghp_second")
+        manage_owner_registry(self.layout, "logout", registry="ghcr.io", owner="second")
+
+        # Logout removes config and prunes empty parent directories.
+        resp_out, code_out = run(envelope("server_registry", application_id=None,
+                                          arguments={"operation": "logout", "registry": "ghcr.io",
+                                                     "owner": "queryplanner"}),
+                                 self.layout, self.system, {})
+        self.assertEqual((code_out, resp_out["result"]), (0, {"registries": []}))
+        self.assertFalse(self.layout.owner_registry_logins.exists())
+
+        # Symlinked _owners or host dir refused.
+        self.layout.registry_logins.mkdir(parents=True, exist_ok=True)
+        self.layout.owner_registry_logins.symlink_to(self.layout.var)
+        with self.assertRaisesRegex(ProvisionError, "symbolic link"):
+            manage_owner_registry(self.layout, "list")
+        with self.assertRaisesRegex(ProvisionError, "symbolic link"):
+            manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="org", username="bot", token="tok")
+        self.layout.owner_registry_logins.unlink()
+
+        self.layout.owner_registry_logins.mkdir(parents=True)
+        (self.layout.owner_registry_logins / "ghcr.io").symlink_to(self.layout.var)
+        with self.assertRaisesRegex(ProvisionError, "symbolic link"):
+            manage_owner_registry(self.layout, "list")
+        (self.layout.owner_registry_logins / "ghcr.io").unlink()
+
+        with patch("shiplord.provision.os.listdir", side_effect=OSError("io")):
+            (self.layout.owner_registry_logins / "ghcr.io").mkdir()
+            with self.assertRaisesRegex(ProvisionError, "could not read"):
+                manage_owner_registry(self.layout, "list")
+        with patch.object(Path, "mkdir", side_effect=OSError("perm")):
+            with self.assertRaisesRegex(ProvisionError, "could not prepare"):
+                manage_owner_registry(self.layout, "login", registry="ghcr.io", owner="org", username="bot", token="tok")
+
     def test_provision_and_deprovision_through_the_admin_entry_point(self):
         response, code = run(encode(envelope()), self.layout, self.system, {})
         self.assertEqual((code, response["status"], response["request_id"]), (0, "ok", "req-1"))

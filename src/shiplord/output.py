@@ -316,7 +316,9 @@ def render_registry(result: dict, target: str, operation: str, say: Say | None =
         say("Registry logins:")
     for item in registries:
         if isinstance(item, dict):
-            say(f"  {item.get('registry', 'unknown')}: {item.get('username', 'unknown')}")
+            target_reg = (f"{item.get('registry', 'unknown')}/{item['owner']}"
+                          if item.get("owner") else item.get("registry", "unknown"))
+            say(f"  {target_reg}: {item.get('username', 'unknown')}")
     if result.get("note"):
         say(f"Note: {result['note']}")
 

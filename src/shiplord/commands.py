@@ -244,6 +244,38 @@ def validate_registry_login(registry: str, username: str, token: str) -> None:
         raise CommandError(str(error)) from None
 
 
+def validate_owner_registry_login(registry: str, owner: str, username: str, token: str) -> tuple[str, str]:
+    """Validate owner-scoped registry login inputs locally before opening SSH."""
+    try:
+        host = registries.validate_login(registry, username, token)
+        normalized_owner = registries.validate_owner(owner)
+    except registries.RegistryPolicyError as error:
+        raise CommandError(str(error)) from None
+    return host, normalized_owner
+
+
+def server_registry_login(admin: AdminClient, *, registry: str, owner: str, username: str,
+                          token: str) -> tuple[int, dict]:
+    """Store an owner-scoped default read-only registry login on the server."""
+    host, normalized_owner = validate_owner_registry_login(registry, owner, username, token)
+    result = admin.call("server_registry", None, {"operation": "login", "registry": host, "owner": normalized_owner,
+                                                  "username": username, "token": token})
+    return 0, {"ok": True, **result,
+               "note": f"Used as the default pull login for private {host}/{normalized_owner}/* images."}
+
+
+def server_registry_other(admin: AdminClient, operation: str, *, registry: str = "ghcr.io",
+                          owner: str | None = None) -> tuple[int, dict]:
+    arguments: dict[str, str] = {"operation": operation}
+    if operation == "logout":
+        try:
+            arguments["registry"] = registries.validate_host(registry)
+            arguments["owner"] = registries.validate_owner(owner)
+        except registries.RegistryPolicyError as error:
+            raise CommandError(str(error)) from None
+    return 0, {"ok": True, **admin.call("server_registry", None, arguments)}
+
+
 def registry_login(manifest: dict, admin: AdminClient, *, registry: str, username: str, token: str) -> tuple[int, dict]:
     """Store a read-only registry login for this application on the server (the token travels only in the frame)."""
     validate_registry_login(registry, username, token)
