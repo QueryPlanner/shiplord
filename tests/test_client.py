@@ -310,6 +310,52 @@ class AdminClientTests(unittest.TestCase):
                 AdminClient("a@h", runner=FakeSsh((frame(message), b"", 1))).call("provision", "orders", {})
             self.assertEqual(caught.exception.code, code)
 
+    def test_cached_sudo_password_reused_across_calls_and_zeroed_on_exit(self):
+        ssh = FakeSsh(
+            (b"", b"sudo: a password is required\n", 1),
+            (ok({"applications": []}), b"", 0),
+            (b"", b"sudo: a password is required\n", 1),
+            (ok({"keys": ["A"]}), b"", 0),
+        )
+        prompts = []
+        with AdminClient("appuser@server", prompt=lambda text: prompts.append(text) or "hunter2", runner=ssh) as client:
+            self.assertEqual(client.call("apps", None, {}), {"applications": []})
+            cached_ref = client._cached_password
+            self.assertIsNotNone(cached_ref)
+            self.assertEqual(client.call("environment", "orders", {"operation": "keys"}), {"keys": ["A"]})
+        self.assertEqual(len(prompts), 1)
+        self.assertIsNone(client._cached_password)
+        self.assertEqual(bytes(cached_ref), b"")
+        for command, _payload in ssh.calls:
+            self.assertNotIn("hunter2", " ".join(command))
+
+    def test_rejected_password_is_not_cached_and_stale_cached_password_is_cleared(self):
+        rejected_fresh = FakeSsh((b"", b"sudo: a password is required\n", 1), (b"", b"Sorry, try again.\n", 1))
+        client = AdminClient("appuser@server", prompt=lambda _text: "wrong-pass", runner=rejected_fresh)
+        with self.assertRaises(ClientError) as caught:
+            client.call("apps", None, {})
+        self.assertEqual(caught.exception.code, 3)
+        self.assertIsNone(client._cached_password)
+        self.assertNotIn("wrong-pass", str(caught.exception))
+
+        rejected_cached = FakeSsh(
+            (b"", b"sudo: a password is required\n", 1),
+            (ok({"applications": []}), b"", 0),
+            (b"", b"sudo: a password is required\n", 1),
+            (b"", b"Sorry, try again.\n", 1),
+        )
+        prompts = []
+        client2 = AdminClient("appuser@server", prompt=lambda text: prompts.append(text) or "hunter2",
+                              runner=rejected_cached)
+        client2.call("apps", None, {})
+        cached_ref = client2._cached_password
+        with self.assertRaises(ClientError) as caught2:
+            client2.call("environment", "orders", {"operation": "keys"})
+        self.assertEqual(caught2.exception.code, 3)
+        self.assertEqual(len(prompts), 1)
+        self.assertIsNone(client2._cached_password)
+        self.assertEqual(bytes(cached_ref), b"")
+
 
 class BootstrapTests(unittest.TestCase):
     SOURCE = Path(shiplord.__file__).parent
