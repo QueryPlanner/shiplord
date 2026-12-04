@@ -709,6 +709,21 @@ From outside the application's checkout, name it and its server together:
 `shiplord deprovision orders --server hetzner-vm --yes`. Both selectors are required, they are used even when the
 current directory has a `ship.toml` for another application, and no manifest is read.
 
+## Using with AI coding agents
+
+Shiplord ships a maintained Agent Skill at [skills/shiplord/SKILL.md](../skills/shiplord/SKILL.md) and an offline
+machine-readable schema command:
+
+```sh
+shiplord agent-guide --json
+```
+
+`shiplord agent-guide --json` runs completely offline (no network, SSH, or `ship.toml` required) and outputs the
+installed CLI version, protocol version, exit-code contract (`0`–`6`), every registered command annotated with its
+`auth_scope` (`local`, `app`, or `admin`), and standard workflow recipes. Copy or install `skills/shiplord/SKILL.md`
+into your coding agent's skills directory so it follows Shiplord's workflows, preflight checks, secret-safety rules,
+and `authorization_required` handoff (`next_command`) automatically.
+
 ## Development
 
 ```sh

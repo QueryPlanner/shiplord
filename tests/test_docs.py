@@ -10,6 +10,8 @@ from typer.testing import CliRunner
 from shiplord import cli
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
+README = Path(__file__).resolve().parents[1] / "README.md"
+SKILL = Path(__file__).resolve().parents[1] / "skills" / "shiplord" / "SKILL.md"
 NATIVE_SECTION = "### Releasing a native binary"
 
 
@@ -51,3 +53,24 @@ class GuideCommandTests(unittest.TestCase):
                 result = CliRunner().invoke(cli.app, invocation[1:] + ["--help"])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertNotIn("No such option", result.output)
+
+    def test_agent_skill_frontmatter_and_commands_match_the_real_cli(self):
+        text = SKILL.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "---")
+        closing = lines.index("---", 1)
+        frontmatter = "\n".join(lines[1:closing])
+        self.assertRegex(frontmatter, r"(?m)^name:\s*shiplord\s*$")
+        self.assertRegex(frontmatter, r"(?m)^description:\s*.+$")
+        invocations = shiplord_invocations(text)
+        self.assertGreaterEqual(len(invocations), 10, invocations)
+        for invocation in invocations:
+            with self.subTest(command=" ".join(invocation)):
+                result = CliRunner().invoke(cli.app, invocation[1:] + ["--help"])
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertNotIn("No such option", result.output)
+                self.assertNotIn("No such command", result.output)
+        for doc in (README, GUIDE):
+            doc_text = doc.read_text(encoding="utf-8")
+            self.assertIn("skills/shiplord/SKILL.md", doc_text)
+            self.assertIn("shiplord agent-guide --json", doc_text)
