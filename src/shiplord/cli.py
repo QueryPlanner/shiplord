@@ -418,8 +418,23 @@ def _helper(manifest: dict) -> HelperClient:
     return HelperClient(manifest["name"], load_server(manifest["server"]), ssh_options=options)
 
 
+def _has_controlling_tty() -> bool:
+    """Whether a controlling terminal can be opened for interactive prompting even when stdin is piped."""
+    flags = os.O_RDWR | getattr(os, "O_NOCTTY", 0)
+    try:
+        descriptor = os.open("/dev/tty", flags)
+    except OSError:
+        return False
+    os.close(descriptor)
+    return True
+
+
 def _interactive_admin_prompt(json_output: bool) -> Callable[[str], str] | None:
-    return getpass.getpass if sys.stdin.isatty() and sys.stderr.isatty() else None
+    if not sys.stderr.isatty():
+        return None
+    if sys.stdin.isatty() or _has_controlling_tty():
+        return getpass.getpass
+    return None
 
 
 def _admin_target(target: str, json_output: bool) -> AdminClient:
