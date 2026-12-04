@@ -7,6 +7,67 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Upgrade
+
+- After installing `shiplord==0.4.0`, run `shiplord server bootstrap <alias>` on
+  each server to install the matching helper (or pass `--allow-agent-admin` to
+  opt in to scoped passwordless `shiplord-admin` sudo). Optionally re-run
+  `shiplord github setup` to regenerate workflows with the new CLI pin.
+
+### Added
+
+- Add opt-in `--allow-agent-admin` on `shiplord server bootstrap` to install a
+  visudo-validated `/etc/sudoers.d/shiplord-admin` policy for scoped passwordless
+  `shiplord-admin` execution, reserve the `admin` app name, and clean up the
+  policy on uninstall.
+- Expose app-scoped read-only metadata actions (`env_keys`, `registry_status`,
+  `keys_list`) on `shiplord-host` behind the `app_metadata_v1` capability so
+  `env keys`, `env diff`, `registry status`, and `keys list` run via the app
+  helper without requiring admin sudo.
+- Add owner-scoped server registry logins (`shiplord server registry login`,
+  `status`, and `logout`) stored under `/etc/shiplord/docker/_owners/<host>/<owner>`,
+  with pull credentials resolved per-app first, then matching owner, then anonymous.
+- Add registry-free direct Docker archive deploys (`shiplord deploy --image-archive`
+  and `shiplord release --direct`, gated by `docker_direct_v1`) that stream
+  gzipped archives over SSH, verify image digests before loading, and tag loaded
+  images under `shiplord.local/<app>:<digest>` for rollback.
+- Run a capabilities preflight in `shiplord release` before building images, add
+  `--github-user` / `SHIPLORD_GH_USER` for multi-account `gh` token selection,
+  and add `shiplord registry login --from-gh` with package-scope validation.
+- Add server-side secret generation via `shiplord env generate` (`hex` or
+  `urlsafe`, with `--if-missing`) that writes `0600` environment files without
+  returning generated values in frames, JSON, or text output.
+- Expose `--storage-path`, `--readiness-timeout`, `--shutdown-timeout`, and
+  `--shutdown-action` on `shiplord configure` and `shiplord setup`.
+- Ship the official Shiplord Agent Skill (`skills/shiplord/SKILL.md`) and an
+  offline `shiplord agent-guide [--json]` command introspecting the CLI.
+- Enrich `shiplord doctor --json` across `--local` (Docker, buildx, registries),
+  `--server` (`capabilities`, `helper_upgrade_recommended`,
+  `admin_noninteractive`), and app scopes (`provisioned`,
+  `helper_upgrade_recommended`, `env_key_count`, `registry_configured`).
+- Return bounded `dirty_paths` and `dirty_count` on `shiplord release` clean-tree
+  refusals and add `--allow-untracked` while continuing to refuse tracked edits.
+- Emit a secret-redacted `next_command` on `authorization_required` responses
+  across admin commands and support one-shot `shiplord setup --skip-ci` across
+  all templates.
+
+### Changed
+
+- Reuse an accepted sudo password in a zeroed `bytearray` across `AdminClient`
+  calls within a single command, clearing it on exit or rejection.
+- Allow `--template generic` in `shiplord setup` without requiring `--skip-ci`,
+  and omit the default reusable quality workflow for generic CI workflows unless
+  explicitly configured.
+
+### Fixed
+
+- Allow interactive sudo prompting via `/dev/tty` when stdin is piped and stderr
+  is attached to a controlling TTY.
+- Respect an existing `[image].repository` in `ship.toml` during
+  `shiplord setup --skip-ci`.
+
 ## [0.3.0] - 2026-11-13
 
 ### Upgrade
@@ -99,7 +160,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Generate valid GitHub Actions branch expressions for release workflows.
 
-[Unreleased]: https://github.com/QueryPlanner/shiplord/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/QueryPlanner/shiplord/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/QueryPlanner/shiplord/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/QueryPlanner/shiplord/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/QueryPlanner/shiplord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/QueryPlanner/shiplord/releases/tag/v0.1.0
