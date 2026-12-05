@@ -217,6 +217,8 @@ jobs:
           context: .
           push: true
           platforms: {platforms}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: ${{{{ steps.meta.outputs.tags }}}}
           labels: |
             ${{{{ steps.meta.outputs.labels }}}}

@@ -142,6 +142,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(trigger["push"]["branches"], ["main"])
         self.assertEqual(trigger["workflow_dispatch"]["inputs"]["check_only"]["default"], False)
 
+    def test_the_build_step_uses_the_github_actions_layer_cache(self):
+        build = next(step for step in self.steps("build", self.deploy_jobs) if step.get("id") == "build-push")
+        self.assertEqual(build["with"]["cache-from"], "type=gha")
+        self.assertEqual(build["with"]["cache-to"], "type=gha,mode=max")
+
     def test_a_pipeline_without_a_quality_workflow_has_no_quality_job_and_no_broken_reference(self):
         text = render_workflow(manifest(), tooling_ref=REF)
         data = parse(text)
